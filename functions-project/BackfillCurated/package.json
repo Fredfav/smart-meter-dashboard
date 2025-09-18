@@ -1,0 +1,8 @@
+{
+    "name": "BuildCuratedDemo",
+    "version": "1.0.0",
+    "main": "index.js",
+    "type": "commonjs",
+    "dependencies": { "mongodb": "^6.6.0" }
+  }
+  

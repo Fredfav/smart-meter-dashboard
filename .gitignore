@@ -1,0 +1,88 @@
+# --- OS / Editors ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# --- Node / Frontend ---
+node_modules/
+.pnpm-store/
+.yarn/
+.yarn-cache/
+.yarnrc.yml
+.npmrc
+dist/
+build/
+.next/
+out/
+.turbo/
+.vercel/
+.cache/
+coverage/
+*.log
+
+# --- Python / Backend ---
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+site/
+pip-wheel-metadata/
+coverage.xml
+htmlcov/
+.testmondata
+
+# --- Env / Secrets (keep templates like .env.example) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.p12
+*.key
+*.crt
+*.jks
+secrets/
+**/secrets/*
+*.credentials.json
+*service-account*.json
+
+# --- Data / Temp / Local state ---
+tmp/
+temp/
+logs/
+*.sqlite3
+*.db
+*.db-journal
+*.tar
+*.zip
+*.gz
+*.tgz
+*.bak
+*.dump
+*.rdb
+*.parquet
+*.csv
+*.tsv
+*.xlsx
+
+# --- Docker / Compose / Volumes cache ---
+**/.docker/
+**/.compose/
+**/docker_volumes/
+# keep Dockerfiles & compose.yml tracked
+
+# --- Misc build systems ---
+*.pid
+*.pid.lock
+.sass-cache/
+.parcel-cache/
+.serverless/
+.docusaurus/

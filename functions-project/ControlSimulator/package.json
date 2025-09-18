@@ -1,0 +1,10 @@
+{
+  "name": "ControlSimulator",
+  "version": "1.0.0",
+  "main": "index.js",
+  "type": "commonjs",
+  "dependencies": {
+    "azure-iothub": "1.16.5",
+    "azure-iot-common": "1.13.2"
+  }
+}

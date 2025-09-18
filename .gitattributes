@@ -1,0 +1,5 @@
+* text=auto
+*.sh  eol=lf
+*.py  diff=python
+*.sql diff=sql
+*.md  diff=markdown

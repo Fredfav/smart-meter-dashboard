@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "@azure/core-auth": "^1.10.0",
+    "@azure/openai": "^2.0.0",
+    "mongodb": "^6.19.0"
+  }
+}

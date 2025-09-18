@@ -1,0 +1,922 @@
+import React, { useState, useEffect } from "react";
+import { Line } from "react-chartjs-2";
+import {
+  Chart as ChartJS,
+  CategoryScale,
+  LinearScale,
+  PointElement,
+  LineElement,
+  Title,
+  Tooltip,
+  Legend,
+  TimeScale,
+} from "chart.js";
+import "chartjs-adapter-luxon";
+
+import AlertBellInline from "./pm-alert/AlertBellInline";
+import PmAlertPanel from "./pm-alert/PmAlertPanel";
+import { usePmAlertFeed } from "./pm-alert/usePmAlertFeed";
+import ErrorBoundary from "./pm-alert/ErrorBoundary";
+
+ChartJS.register(
+  CategoryScale,
+  LinearScale,
+  PointElement,
+  LineElement,
+  Title,
+  Tooltip,
+  Legend,
+  TimeScale
+);
+
+// === API Endpoints ===
+const DATA_API_URL = "/api/GetMeterData";
+const METER_LIST_API_URL = "/api/GetMeterList";
+const AGENT_API_URL = "/api/AutonomousAgent";
+const TICKETS_API_URL = "/api/GetMaintenanceTickets";
+
+// === Fabric workspace link ===
+const FABRIC_WORKSPACE_ID = "50f175c0-98c3-4f45-bc51-09f28b39ea04";
+const openFabric = () =>
+  window.open(
+    `https://app.fabric.microsoft.com/groups/${FABRIC_WORKSPACE_ID}/list`,
+    "_blank",
+    "noopener,noreferrer"
+  );
+
+// If your UI runs on a different origin than your Function App, set this once in the console:
+//   window.__API_BASE__ = "https://<yourapp>.azurewebsites.net"
+// If Backfill is authLevel:function and needs a key:
+//   window.__BACKFILL_CODE__ = "<function-or-host-key>"
+const API_BASE = (window.__API_BASE__ ? String(window.__API_BASE__).replace(/\/$/, "") : "");
+
+// === Visual ===
+const CHART_COLORS = ["#2563eb", "#db2777", "#f97316", "#16a34a", "#7c3aed", "#ca8a04"];
+
+const styles = {
+  container: {
+    fontFamily:
+      "Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif",
+    padding: "2rem",
+    maxWidth: "1600px",
+    margin: "auto",
+    backgroundColor: "#f9f9f9",
+  },
+  header: { marginBottom: "2rem", borderBottom: "1px solid #ddd", paddingBottom: "1rem" },
+  title: { fontSize: "2.25rem", fontWeight: 700 },
+  controlsCard: {
+    backgroundColor: "white",
+    padding: "1.5rem",
+    borderRadius: "0.75rem",
+    border: "1px solid #e2e8f0",
+    boxShadow: "0 1px 3px 0 rgba(0, 0, 0, 0.05)",
+    marginBottom: "2rem",
+    display: "grid",
+    gridTemplateColumns: "1fr 1fr",
+    gap: "1.5rem",
+    alignItems: "center",
+  },
+  mainContentGrid: {
+    display: "grid",
+    gridTemplateColumns: "2fr 1fr",
+    gap: "1.5rem",
+    alignItems: "start",
+  },
+  chartCard: {
+    border: "1px solid #ddd",
+    borderRadius: "8px",
+    padding: "1.5rem",
+    backgroundColor: "white",
+    boxShadow: "0 4px 6px rgba(0, 0, 0, 0.05)",
+  },
+  aiCard: {
+    border: "1px solid #1e40af",
+    borderRadius: "8px",
+    padding: "1.5rem",
+    backgroundColor: "#eff6ff",
+  },
+  aiTitle: { fontSize: "1.25rem", fontWeight: "bold", color: "#1d4ed8", marginBottom: "1rem" },
+  chartContainer: { position: "relative", height: "50vh" },
+  ticketsCard: {
+    gridColumn: "1 / -1",
+    border: "1px solid #ddd",   // 👈 fixed invalid quotes
+    borderRadius: "8px",
+    padding: "1.5rem",
+    backgroundColor: "white",
+    boxShadow: "0 4px 6px rgba(0, 0, 0, 0.05)",
+    marginTop: "1.5rem",
+  },
+  ticketsTitle: { fontSize: "1.25rem", fontWeight: "bold", marginBottom: "1rem" },
+  ticketItem: { borderBottom: "1px solid #eee", padding: "0.75rem 0" },
+  label: { display: "block", fontSize: "1.125rem", fontWeight: 600, marginBottom: "0.5rem" },
+  select: {
+    width: "100%",
+    padding: "0.75rem",
+    border: "1px solid #cbd5e1",
+    borderRadius: "0.5rem",
+    boxSizing: "border-box",
+    backgroundColor: "white",
+  },
+  radioGroup: { display: "flex", gap: "1rem", marginTop: "0.5rem", alignItems: "center" },
+  radioLabel: { marginLeft: "0.5rem", cursor: "pointer", textTransform: "capitalize" },
+};
+
+const tag = (text, bg, fg) => ({
+  display: "inline-block",
+  padding: "2px 8px",
+  borderRadius: 999,
+  fontSize: 12,
+  fontWeight: 700,
+  marginRight: 8,
+  background: bg,
+  color: fg,
+});
+const priorityStyle = (p) => {
+  const s = String(p || "").toLowerCase();
+  if (s === "critical") return tag(p, "#fee2e2", "#991b1b");
+  if (s === "high") return tag(p, "#ffedd5", "#9a3412");
+  if (s === "medium") return tag(p, "#fef3c7", "#a16207");
+  if (s === "low") return tag(p, "#d1fae5", "#065f46");
+  return tag(p || "Info", "#e2e8f0", "#334155");
+};
+const statusStyle = (st) => {
+  const s = String(st || "").toLowerCase();
+  if (s === "open") return tag(st, "#dbeafe", "#1e40af");
+  if (s === "in progress") return tag(st, "#ede9fe", "#5b21b6");
+  if (s === "closed") return tag(st, "#dcfce7", "#166534");
+  return tag(st || "—", "#e2e8f0", "#334155");
+};
+const chip = (text) => ({
+  display: "inline-block",
+  padding: "2px 8px",
+  borderRadius: 999,
+  fontSize: 12,
+  fontWeight: 600,
+  border: "1px solid #cbd5e1",
+  background: "#f1f5f9",
+  marginRight: 6,
+  marginTop: 4,
+  color: "#0f172a",
+  textDecoration: "none",
+});
+
+// ===== Plan icons =====
+const StepIcon = ({ t }) => (
+  <span style={{ display: "inline-block", width: 20, textAlign: "center", marginRight: 8 }}>
+    {t === "control" ? "⚙️" : t === "ticket" ? "📝" : "🔍"}
+  </span>
+);
+
+// ===== Action Plan (two cards) =====
+function PlanCards({ actions, assetId }) {
+  let control = null, ticket = null;
+  if (Array.isArray(actions)) {
+    for (const a of actions) {
+      const fn = String(a.function || "").trim();
+      if (!control && fn === "control_simulator") control = a;
+      if (!ticket && fn === "create_maintenance_ticket") ticket = a;
+    }
+  }
+  if (!control) control = { function: "control_simulator", args: { action: "reduce_load", meterId: assetId, value: 0.25 } };
+  if (!ticket)  ticket  = { function: "create_maintenance_ticket", args: { assetId, issue: "Create ticket with numeric evidence.", priority: "High", attachments: [] } };
+
+  const pct = typeof control.args?.value === "number" ? Math.round(control.args.value * 100) : 25;
+  const ctlMeter = control.args?.meterId || assetId || "asset";
+  const tPr  = ticket.args?.priority || "High";
+  const tAtt = (Array.isArray(ticket.args?.attachments) ? ticket.args.attachments : []).slice(0, 2);
+
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+      <div style={{ background:"#e0f2fe", border:"1px solid #7dd3fc", borderRadius:10, padding:12 }}>
+        <div style={{ fontWeight:900, marginBottom:4, color:"#0c4a6e" }}>Reduce Load</div>
+        <div style={{ color:"#0c4a6e" }}>
+          Set <b>{ctlMeter}</b> to <b>{pct}%</b> for 2–5 minutes to stabilize.
+        </div>
+      </div>
+      <div style={{ background:"#ecfdf5", border:"1px solid #86efac", borderRadius:10, padding:12 }}>
+        <div style={{ fontWeight:900, marginBottom:4, color:"#064e3b" }}>Create Ticket</div>
+        <div style={{ color:"#064e3b" }}>
+          <b>{tPr}</b> priority with numeric evidence{tAtt.length ? <> (KB: {tAtt.join(", ")}).</> : "."}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ActionPlan({ narrative, proposedActions }) {
+  const extractPlanText = (fp) => {
+    if (!fp) return null;
+    const idx = fp.toLowerCase().indexOf("**proposed plan**");
+    if (idx === -1) return null;
+    return fp.slice(idx + "**proposed plan**".length).trim();
+  };
+  const planText = extractPlanText(narrative);
+
+  const itemsFromActions = Array.isArray(proposedActions)
+    ? proposedActions.map((step) => {
+        const fn = String(step.function || "").trim();
+        const args = step.args || {};
+        if (fn === "control_simulator") {
+          const a = String(args.action || "reduce_load");
+          if (a === "reduce_load") {
+            const pct = typeof args.value === "number" ? Math.round(args.value * 100) : 25;
+            return { icon: "control", text: `Reduce load to **${pct}%** on **${args.meterId || "asset"}** for 2–5 minutes to stabilize.` };
+          }
+          if (a === "inject_fault") {
+            const typ = args?.params?.type || "spike";
+            return { icon: "control", text: `Inject **${typ}** fault on **${args.meterId || "asset"}** for demonstration (temporary).` };
+          }
+          if (a === "inject_gap") {
+            const kind = args?.params?.kind || "short";
+            return { icon: "control", text: `Simulate a **${kind}** telemetry gap on **${args.meterId || "asset"}**.` };
+          }
+          return { icon: "control", text: `Send **${a}** to **${args.meterId || "asset"}**.` };
+        } else if (fn === "create_maintenance_ticket") {
+          const pr = args.priority || "High";
+          const kb = (Array.isArray(args.attachments) ? args.attachments : []).slice(0, 2);
+          return { icon: "ticket", text: `Create a **${pr}** priority ticket for **${args.assetId || "asset"}** with numeric evidence${kb.length ? ` (KB: ${kb.join(", ")})` : ""}.` };
+        }
+        return { icon: "note", text: `Call **${fn}** with args.` };
+      })
+    : [];
+
+  const linesFromText =
+    (!itemsFromActions.length && planText
+      ? planText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+      : null) || [];
+
+  if (!itemsFromActions.length && !linesFromText.length) return null;
+
+  return (
+    <div style={{ marginBottom: 10, background: "#f8fafc", border: "1px solid #cbd5e1", padding: 12, borderRadius: 8 }}>
+      <div style={{ fontWeight: 900, color: "#0f172a", marginBottom: 6 }}>Proposed Plan</div>
+      {itemsFromActions.length ? (
+        <ol style={{ margin: 0, paddingLeft: 0, listStyle: "none", color: "#0f172a" }}>
+          {itemsFromActions.map((it, i) => (
+            <li key={i} style={{ display: "flex", alignItems: "flex-start", marginBottom: 6 }}>
+              <StepIcon t={it.icon} />
+              <span dangerouslySetInnerHTML={{ __html: it.text.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>") }} />
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <ol style={{ margin: 0, paddingLeft: 16, color: "#0f172a" }}>
+          {linesFromText.map((l, i) => (
+            <li key={i} style={{ marginBottom: 4 }}>{l.replace(/^\d+[\).\s]|^[-•]\s/, "")}</li>
+          ))}
+        </ol>
+      )}
+      <p style={{ fontSize: 12, color: "#64748b", marginTop: 8 }}>Approve to execute these steps.</p>
+    </div>
+  );
+}
+
+/* ===== AgentPanel ===== */
+function AgentPanel({ agentResponse, loading, executing, onAnalyze, onApprove }) {
+  const hasResponse = !!agentResponse;
+  const narrative =
+    agentResponse?.final_plan || agentResponse?.message?.content || "";
+
+  const evidence  = agentResponse?.evidence || null;
+  const proposed  = Array.isArray(evidence?.proposed_actions) ? evidence.proposed_actions : [];
+  const executed  = Array.isArray(evidence?.executed_actions) ? evidence.executed_actions : [];
+  const stats     = evidence?.stats || null;
+  const spikes    = Array.isArray(evidence?.spikes) ? evidence.spikes : [];
+  const kbIds     = evidence?.kb_ids || [];
+  const assetId   = evidence?.assetId || "";
+
+  const [showEvidence, setShowEvidence] = React.useState(false);
+  const para = { margin: "6px 0", color: "#0f172a", fontFamily: "Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" };
+
+  const extractPlanText = (fp) => {
+    if (!fp) return null;
+    const idx = fp.toLowerCase().indexOf("**proposed plan**");
+    if (idx === -1) return null;
+    return fp.slice(idx + "**proposed plan**".length).trim();
+  };
+  const planTextFallback = extractPlanText(narrative);
+
+  return (
+    <>
+      <div style={{ lineHeight: 1.5, marginBottom: 10, background: "white", padding: "12px", borderRadius: 6, border: "1px solid #dbeafe" }}>
+        {loading && <p style={{ ...para, opacity: 0.75 }}>Agent is analyzing…</p>}
+        {!loading && !hasResponse && <p style={{ ...para, opacity: 0.85 }}>Click <em>Analyze &amp; Formulate Plan</em> to engage the agent.</p>}
+        {!loading && hasResponse &&
+          String(narrative).split(/\n{2,}|\r?\n(?=\r?\n)/g).filter(Boolean).slice(0, 6)
+            .map((p, i) => <p key={i} style={para}>{p.trim()}</p>)
+        }
+      </div>
+
+      {hasResponse && <PlanCards actions={proposed} assetId={assetId} />}
+      {!hasResponse && planTextFallback && <ActionPlan narrative={narrative} proposedActions={[]} />}
+
+      {executed.length > 0 && (
+        <div style={{ marginBottom: 10, background: "#ecfdf5", border: "1px solid #bbf7d0", padding: 12, borderRadius: 6 }}>
+          <div style={{ fontWeight: 700, color: "#065f46", marginBottom: 6 }}>Executed Actions</div>
+          <ul style={{ margin: 0, paddingLeft: 18, color: "#065f46" }}>
+            {executed.map((a, i) => (
+              <li key={i}>
+                {a.function} — {a.ok ? "OK" : "Failed"}
+                {a.status ? ` (status ${a.status})` : a.reason ? ` (${a.reason})` : a.error ? ` (${a.error})` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {hasResponse && (stats || (kbIds && kbIds.length)) && (
+        <div style={{ marginTop: 12, borderTop: "1px solid #bfdbfe", paddingTop: 10 }}>
+          <button onClick={() => setShowEvidence((v) => !v)}
+                  style={{ background:"transparent", color:"#1d4ed8", border:"1px solid #1d4ed8", borderRadius:6, padding:"6px 10px", fontWeight:600, cursor:"pointer" }}>
+            {showEvidence ? "Hide Evidence" : "Show Evidence"}
+          </button>
+          {showEvidence && (
+            <div style={{ marginTop:10, background:"white", padding:12, borderRadius:6, border:"1px solid #dbeafe" }}>
+              {stats && (
+                <ul style={{ margin: 0, paddingLeft: 16, fontSize: 13, color: "#0f172a" }}>
+                  {"mean" in stats && <li>Mean: <b>{Number(stats.mean).toFixed(2)}</b> kWh</li>}
+                  {"p90" in stats && <li>p90: <b>{Number(stats.p90).toFixed(2)}</b> kWh</li>}
+                  {"min" in stats && "max" in stats && (<li>Range: <b>{Number(stats.min).toFixed(3)}</b>–<b>{Number(stats.max).toFixed(3)}</b> kWh</li>)}
+                  {Array.isArray(spikes) && spikes.length > 0 && (
+                    <li>Spikes: {spikes.slice(0, 3).map((s, i) => (
+                      <span key={i}><b>{Number(s.v ?? s.value ?? s).toFixed(3)}</b>{s.ts ? ` @ ${s.ts}` : ""}{i < Math.min(2, spikes.length - 1) ? ", " : ""}</span>
+                    ))}</li>
+                  )}
+                </ul>
+              )}
+              {kbIds && kbIds.length > 0 && (
+                <p style={{ marginTop: 6, fontSize: 12, color: "#0f172a" }}>
+                  KB: {kbIds.slice(0, 6).map((k, i) =>
+                    <span key={i} style={{ display:"inline-block", padding:"2px 8px", border:"1px solid #cbd5e1", borderRadius:999, marginRight:6 }}>
+                      {String(k)}
+                    </span>)}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 12 }}>
+        <button onClick={onAnalyze} disabled={loading || executing}
+          style={{ background:"#1d4ed8", color:"white", fontWeight:"bold", padding:"0.75rem 1.5rem", borderRadius:"0.5rem", border:"none", cursor:(loading||executing)?"not-allowed":"pointer" }}>
+          {loading ? "Analyzing…" : "Analyze & Formulate Plan"}
+        </button>
+        <button onClick={onApprove} disabled={executing || !hasResponse}
+          style={{ background: hasResponse ? "#16a34a" : "#9ca3af", color:"white", fontWeight:"bold", padding:"0.75rem 1.5rem", borderRadius:"0.5rem", border:"none", cursor:(executing||!hasResponse)?"not-allowed":"pointer" }}>
+          {executing ? "Executing…" : "Approve & Execute Plan"}
+        </button>
+      </div>
+    </>
+  );
+}
+
+// ===== Chart helpers =====
+function inferStepSec(points) {
+  if (!points || points.length < 2) return 60;
+  const deltas = [];
+  for (let i = 1; i < points.length; i++) deltas.push((points[i].x - points[i - 1].x) / 1000);
+  deltas.sort((a, b) => a - b);
+  const mid = Math.floor(deltas.length / 2);
+  const med = deltas.length % 2 ? deltas[mid] : (deltas[mid - 1] + deltas[mid]) / 2;
+  return Math.max(1, Math.min(300, Math.round(med)));
+}
+function insertNullBreaks(sortedPoints, stepSec) {
+  if (!sortedPoints.length) return [];
+  const out = [sortedPoints[0]];
+  for (let i = 1; i < sortedPoints.length; i++) {
+    const prev = sortedPoints[i - 1], curr = sortedPoints[i];
+    const dt = (curr.x - prev.x) / 1000;
+    if (dt > stepSec * 1.1) {
+      const mid = new Date(prev.x.getTime() + stepSec * 1000);
+      out.push({ x: mid, y: null }); // break to show a hole
+    }
+    out.push(curr);
+  }
+  return out;
+}
+function buildCuratedLocal(rawPoints, stepSec, maxSteps = 12) {
+  const out = [];
+  for (let i = 0; i < rawPoints.length - 1; i++) {
+    const a = rawPoints[i], b = rawPoints[i + 1];
+    out.push({ x: a.x, y: a.y, q: { status: "ok" } });
+    const dt = (b.x - a.x) / 1000;
+    const missing = Math.round(dt / stepSec) - 1;
+    if (missing > 0 && missing <= maxSteps) {
+      for (let k = 1; k <= missing; k++) {
+        const alpha = k / (missing + 1);
+        const ts = new Date(a.x.getTime() + k * stepSec * 1000);
+        const y = a.y + alpha * (b.y - a.y);
+        out.push({ x: ts, y: Number(y.toFixed(3)), q: { status: "estimated", method: "lininterp", confidence: 0.9 } });
+      }
+    }
+  }
+  if (rawPoints.length) out.push({ x: rawPoints[rawPoints.length - 1].x, y: rawPoints[rawPoints.length - 1].y, q: { status: "ok" } });
+  return out.filter(p => p.q && p.q.status === "estimated").map(p => ({
+    meter_id: "__local__", timestamp: p.x.toISOString(), kilowatt_hours: p.y, quality: p.q
+  }));
+}
+
+function App() {
+  const [meterData, setMeterData] = useState([]);
+  const [curatedData, setCuratedData] = useState([]);
+  // Pinned curated overlay that survives auto-refresh while the toggle is ON
+  const [curatedPinned, setCuratedPinned] = useState([]);
+  const keyOf = (d) => `${d.meter_id}|${new Date(d.timestamp).getTime()}`;
+  const mergeCurated = (prev, incoming) => {
+    const map = new Map(prev.map(p => [keyOf(p), p]));
+    for (const d of (incoming || [])) map.set(keyOf(d), d);
+    return Array.from(map.values());
+  };
+
+  const [meterList, setMeterList] = useState([]);
+  const [tickets, setTickets] = useState([]);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [selectedMeterId, setSelectedMeterId] = useState("");
+  const [timeRange, setTimeRange] = useState("realtime");
+  const [agentResponse, setAgentResponse] = useState(null);
+  const [loadingAnalysis, setLoadingAnalysis] = useState(false);
+  const [executing, setExecuting] = useState(false);
+
+  const [showCurated, setShowCurated] = useState(false);
+  const [buildingCurated, setBuildingCurated] = useState(false);
+  const [buildMsg, setBuildMsg] = useState("");
+
+  const { alerts, latest, count, hasAlert, refresh, markSeen } = usePmAlertFeed(API_BASE, 15000);
+  const [pmOpen, setPmOpen] = useState(false);
+  const [pmIndex, setPmIndex] = useState(0);
+
+  // when clicking the bell, open on the newest unseen (latest)
+  const openDrawer = () => {
+    if (!alerts || alerts.length === 0) return;
+    const idx = alerts.findIndex(a => a?._id === latest?._id);
+    const startIdx = idx >= 0 ? idx : 0;
+    if (!alerts[startIdx]?._id) return;
+    markSeen(alerts[startIdx]._id);
+    setPmIndex(startIdx);
+    setPmOpen(true);
+  };
+
+  // auto-close if alerts become empty while the drawer is open
+  useEffect(() => {
+    if (pmOpen && (!alerts || alerts.length === 0)) setPmOpen(false);
+  }, [pmOpen, alerts?.length]);
+
+  useEffect(() => {
+    const id = "inter-font";
+    if (!document.getElementById(id)) {
+      const l = document.createElement("link");
+      l.id = id;
+      l.rel = "stylesheet";
+      l.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap";
+      document.head.appendChild(l);
+    }
+  }, []);
+
+  // Data refresh
+  useEffect(() => {
+    const fetchData = async (isInitialLoad = false) => {
+      if (isInitialLoad) { setLoading(true); setError(null); }
+      try {
+        const [metersRes, ticketsRes, dataRes] = await Promise.all([
+          fetch(METER_LIST_API_URL),
+          fetch(TICKETS_API_URL),
+          fetch(`${DATA_API_URL}?range=${timeRange}`),
+        ]);
+
+        if (metersRes.ok) setMeterList(await metersRes.json());
+        if (ticketsRes.ok) {
+          const t = await ticketsRes.json();
+          setTickets(Array.isArray(t) ? t : []);
+        } else setTickets([]);
+
+        if (dataRes.ok) {
+          const payload = await dataRes.json();
+          const raw = Array.isArray(payload) ? payload : payload?.raw || [];
+          const cur = payload?.curated || [];
+          setMeterData(Array.isArray(raw) ? raw : []);
+          // Preserve local overlay when server returns empty curated
+          setCuratedData(prev => (Array.isArray(cur) && cur.length > 0) ? cur : prev);
+          // Pin curated when toggle is ON and server returned points
+          if (showCurated && Array.isArray(cur) && cur.length > 0) {
+            setCuratedPinned(prev => mergeCurated(prev, cur));
+          }
+        } else {
+          // keep previous; do NOT wipe curated overlay on transient errors
+          setMeterData(prev => prev);
+        }
+      } catch (e) { setError(e.message); }
+      finally { if (isInitialLoad) setLoading(false); }
+    };
+
+    fetchData(true);
+    const id = setInterval(() => fetchData(false), 5000);
+    return () => clearInterval(id);
+  }, [timeRange, showCurated]); // include toggle so we pin when it turns on
+
+  // Analyze (dry-run)
+  const analyze = async () => {
+    const dataToAnalyze = selectedMeterId
+      ? meterData.filter((d) => d.meter_id === selectedMeterId)
+      : meterData;
+    if (dataToAnalyze.length === 0) return;
+
+    setAgentResponse(null);
+    setExecuting(false);
+    setLoadingAnalysis(true);
+
+    const history = agentResponse?.history || [];
+    try {
+      const res = await fetch(AGENT_API_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ meterData: dataToAnalyze, conversationHistory: history, allowActions: false }),
+      });
+      if (!res.ok) throw new Error(`AI Agent failed: ${res.status}`);
+      setAgentResponse(await res.json());
+    } catch (e) {
+      setAgentResponse((prev) => ({ ...(prev || {}), final_plan: `Error: Could not get analysis. ${e.message}` }));
+    } finally { setLoadingAnalysis(false); }
+  };
+
+  // Approve (execute)
+  const approve = async () => {
+    if (!agentResponse) return;
+    const dataToAnalyze = selectedMeterId
+      ? meterData.filter((d) => d.meter_id === selectedMeterId)
+      : meterData;
+    if (dataToAnalyze.length === 0) return;
+
+    const proposals = agentResponse?.evidence?.proposed_actions || [];
+    setExecuting(true);
+    try {
+      const res = await fetch(AGENT_API_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          meterData: dataToAnalyze,
+          conversationHistory: agentResponse?.history || [],
+          allowActions: true,
+          executeActions: proposals,
+        }),
+      });
+      if (!res.ok) throw new Error(`AI Agent failed: ${res.status}`);
+      const body = await res.json();
+
+      setAgentResponse((prev) => ({
+        ...(prev || {}),
+        final_plan: prev?.final_plan || body?.final_plan || "",
+        evidence: { ...(prev?.evidence || {}), ...(body?.evidence || {}) },
+        history: prev?.history || body?.history || [],
+      }));
+
+      try {
+        const t = await fetch(TICKETS_API_URL);
+        if (t.ok) setTickets(await t.json());
+      } catch {}
+    } catch (e) {
+      setAgentResponse((prev) => ({
+        ...(prev || {}),
+        evidence: { ...(prev?.evidence || {}), executed_actions: [{ function: "execute", ok: false, error: e.message }] },
+        final_plan: prev?.final_plan || "Execution attempted.",
+      }));
+    } finally { setExecuting(false); }
+  };
+
+  // Build curated demo (server → local fallback) and PIN curated so it persists
+  const buildCuratedDemo = async () => {
+    setBuildingCurated(true); setBuildMsg("");
+
+    const hours = timeRange === "day" ? 24 : timeRange === "hour" ? 1 : 0.25; // ~15 min
+    const maxShortSteps = 12; // up to ~1 min at 5s
+    const qs = new URLSearchParams({ hours: String(hours), maxShortSteps: String(maxShortSteps) });
+    if (selectedMeterId) qs.set("meterId", selectedMeterId);
+
+    const backfillUrl = `${API_BASE}/api/BackfillCurated`;
+    const getDataUrl  = `${API_BASE}/api/GetMeterData?range=${timeRange}`;
+    const code = window.__BACKFILL_CODE__ ? `&code=${encodeURIComponent(window.__BACKFILL_CODE__)}` : "";
+
+    try {
+      const fullUrl = `${backfillUrl}?${qs.toString()}${code}`;
+      console.log("[BuildCurated] calling:", fullUrl);
+      const resp = await fetch(fullUrl, { method: "GET" });
+      if (!resp.ok) throw new Error(`Backfill ${resp.status}`);
+
+      // Refresh and PIN curated from server
+      const r = await fetch(getDataUrl);
+      if (r.ok) {
+        const payload = await r.json();
+        const raw = Array.isArray(payload) ? payload : payload?.raw || [];
+        const cur = payload?.curated || [];
+        setMeterData(Array.isArray(raw) ? raw : []);
+        setCuratedData(prev => (Array.isArray(cur) && cur.length > 0) ? cur : prev);
+        if (Array.isArray(cur) && cur.length > 0) {
+          setCuratedPinned(prev => mergeCurated(prev, cur));
+        }
+        setShowCurated(true);
+        setBuildMsg(`Curated built (${cur?.length || 0} points in window)`);
+      } else {
+        setShowCurated(true);
+        setBuildMsg("Curated built (refresh pending)");
+      }
+    } catch (e) {
+      console.warn("[BuildCurated] server build failed; local overlay:", e?.message || e);
+      try {
+        const raw = selectedMeterId ? meterData.filter(d => d.meter_id === selectedMeterId) : meterData;
+        const pts = raw.map(r => ({ x:new Date(r.timestamp), y:r.kilowatt_hours })).sort((a,b)=>a.x-b.x);
+        const step = inferStepSec(pts);
+        const local = buildCuratedLocal(pts, step, maxShortSteps); // estimated points only
+        setCuratedData(prev => mergeCurated(prev, local));
+        setCuratedPinned(prev => mergeCurated(prev, local));
+        setShowCurated(true);
+        setBuildMsg("Curated overlay (local) built for window");
+      } catch {
+        setBuildMsg("Could not build curated overlay");
+      }
+    } finally {
+      setBuildingCurated(false);
+    }
+  };
+
+  // Build chart datasets (raw + optional curated overlay)
+  const chartData = (() => {
+    const base = selectedMeterId
+      ? meterData.filter((d) => d.meter_id === selectedMeterId)
+      : meterData;
+
+    // Prefer pinned curated when ON; fall back to curatedData if pinned empty
+    const curSource = showCurated
+      ? (curatedPinned.length ? curatedPinned : curatedData)
+      : [];
+    const cur = showCurated
+      ? (selectedMeterId
+          ? curSource.filter(d => d.meter_id === selectedMeterId || d.meter_id === "__local__")
+          : curSource)
+      : [];
+
+    // group raw by meter
+    const groupRaw = (arr) =>
+      arr.reduce((acc, r) => {
+        (acc[r.meter_id] = acc[r.meter_id] || []).push({
+          x: new Date(r.timestamp),
+          y: r.kilowatt_hours
+        });
+        return acc;
+      }, {});
+    const gRaw = groupRaw(base);
+
+    // RAW: insert null breakers so holes are visible when curated is OFF
+    const ds = [];
+    Object.keys(gRaw).forEach((id, i) => {
+      const sorted = gRaw[id].sort((a,b)=>a.x-b.x);
+      const step = inferStepSec(sorted);
+      const withBreaks = insertNullBreaks(sorted, step);
+      ds.push({
+        label: id,
+        data: withBreaks,
+        spanGaps: false, // 👈 show holes
+        borderColor: CHART_COLORS[i % CHART_COLORS.length],
+        backgroundColor: `${CHART_COLORS[i % CHART_COLORS.length]}1A`,
+        fill: true,
+        tension: 0.35,
+        pointRadius: 0
+      });
+    });
+
+    // CURATED: dotted overlay when ON
+    if (showCurated) {
+      const groupCur = (arr) =>
+        arr.reduce((acc, r) => {
+          (acc[r.meter_id] = acc[r.meter_id] || []).push({
+            x: new Date(r.timestamp),
+            y: r.kilowatt_hours,
+            q: r.quality
+          });
+          return acc;
+        }, {});
+      const gCur = groupCur(cur);
+      Object.keys(gCur).forEach((id, i) => {
+        ds.push({
+          label: `${id} (curated)`,
+          data: gCur[id].sort((a,b)=>a.x-b.x),
+          borderColor: CHART_COLORS[i % CHART_COLORS.length],
+          borderDash: [6, 6],
+          backgroundColor: "transparent",
+          fill: false,
+          tension: 0.1,
+          pointRadius: 0
+        });
+      });
+    }
+
+    return { datasets: ds };
+  })();
+
+  const xUnit = timeRange === "realtime" ? "second" : "minute";
+  const chartOptions = {
+    responsive: true,
+    maintainAspectRatio: false,
+    scales: {
+      x: {
+        type: "time",
+        adapters: { date: { zone: "utc" } },
+        time: { unit: xUnit, tooltipFormat: "yyyy-LL-dd HH:mm:ss 'UTC'" },
+        title: { display: true, text: "Time (UTC)" },
+      },
+      y: { beginAtZero: false, title: { display: true, text: "kWh" } },
+    },
+    plugins: { legend: { display: true, position: "top" } },
+    interaction: { mode: "index", intersect: false },
+  };
+
+  // Tickets (sort, filter by asset)
+  const ticketsToShow = (Array.isArray(tickets) ? tickets : [])
+    .filter((t) => !selectedMeterId || t.assetId === selectedMeterId)
+    .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+  const fmtUTC = (ts) => ts ? new Date(ts).toISOString().replace("T", " ").replace("Z", " UTC") : "—";
+
+  return (
+    <div style={styles.container}>
+      <header
+        style={{
+          background: "#f3f4f6",
+          padding: "18px 20px",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between"
+        }}
+      >
+        <h1 style={{ margin: 0 }}>Smart Meter Dashboard</h1>
+        <div style={{ display: "flex", alignItems: "center" }}>
+          <AlertBellInline
+            hasAlert={hasAlert}
+            count={count}
+            onClick={openDrawer}
+          />
+        </div>
+      </header>
+      {/* Panel once at root */}
+      {pmOpen && alerts && alerts.length > 0 && (
+        <ErrorBoundary>
+          <PmAlertPanel
+            open={pmOpen}
+            alerts={alerts}
+            index={pmIndex}
+            onIndexChange={(i) => { setPmIndex(i); const cur = alerts[i]; if (cur?._id) markSeen(cur._id); }}
+            apiBase={API_BASE}
+            onClose={() => setPmOpen(false)}
+            onAfterAction={() => { refresh(); }}
+          />
+        </ErrorBoundary>
+      )}
+
+
+      <div style={styles.controlsCard}>
+        <div>
+          <label style={styles.label}>Filter by Asset</label>
+          <select style={styles.select} value={selectedMeterId} onChange={(e) => setSelectedMeterId(e.target.value)}>
+            <option value="">All Assets</option>
+            {meterList.map((id) => (<option key={id} value={id}>{id}</option>))}
+          </select>
+        </div>
+
+        <div>
+          <label style={styles.label}>Select Time Range</label>
+          <div style={styles.radioGroup}>
+            {["day", "hour", "realtime"].map((r) => (
+              <div key={r}>
+                <input type="radio" id={`r-${r}`} name="timeRange" value={r}
+                  checked={timeRange === r} onChange={() => setTimeRange(r)} />
+                <label htmlFor={`r-${r}`} style={styles.radioLabel}>{r}</label>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ marginTop: "0.75rem", display: "flex", gap: 8, justifyContent: "flex-end", alignItems: "center" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <input type="checkbox" checked={showCurated} onChange={(e) => setShowCurated(e.target.checked)} />
+              Show Curated (filled)
+            </label>
+            <button onClick={openFabric}
+              style={{ background: "#0ea5e9", color: "white", border: "none", borderRadius: 8, padding: "0.6rem 1rem", fontWeight: 600, cursor: "pointer" }}>
+              Open in Fabric
+            </button>
+            <button onClick={buildCuratedDemo} disabled={buildingCurated}
+              style={{ background: buildingCurated ? "#9ca3af" : "#16a34a", color: "white", border: "none", borderRadius: 8, padding: "0.6rem 1rem", fontWeight: 700, cursor: buildingCurated ? "not-allowed" : "pointer" }}>
+              {buildingCurated ? "Building…" : "Build Curated (demo)"}
+            </button>
+          </div>
+          {buildMsg && <div style={{ marginTop: 6, fontSize: 12, color: "#065f46" }}>✓ {buildMsg}</div>}
+        </div>
+      </div>
+
+      {loading && <p>Loading data...</p>}
+      {error && <p style={{ color: "#dc2626", fontWeight: "bold" }}>{error}</p>}
+
+      {!loading && !error && (
+        <main>
+          <div style={styles.mainContentGrid}>
+            <div style={styles.chartCard}>
+              <h2 style={{ textTransform: "capitalize" }}>
+                Consumption for {selectedMeterId || "All Assets"} ({timeRange})
+              </h2>
+              <div style={styles.chartContainer}>
+                {chartData.datasets.length > 0 ? <Line options={chartOptions} data={chartData} /> : <p>No data found.</p>}
+              </div>
+            </div>
+
+            {/* AI Panel */}
+            <div style={styles.aiCard}>
+              <h2 style={styles.aiTitle}>AI Field Operations Agent</h2>
+              <AgentPanel
+                agentResponse={agentResponse}
+                loading={loadingAnalysis}
+                executing={executing}
+                onAnalyze={analyze}
+                onApprove={approve}
+              />
+            </div>
+          </div>
+
+          {/* Tickets */}
+          <div style={styles.ticketsCard}>
+            <h2 style={styles.ticketsTitle}>Live Maintenance Log</h2>
+            <div>
+              {ticketsToShow.length > 0 ? (
+                ticketsToShow.map((t, idx) => {
+                  const id = t._id || `${t.assetId}-${t.createdAt || idx}`;
+                  const pr = t.priority || "High";
+                  const st = t.status || "Open";
+                  const atts = Array.isArray(t.attachments) ? t.attachments : [];
+                  const ev = t.evidence || null;
+                  return (
+                    <div key={id} style={styles.ticketItem}>
+                      <p>
+                        <span style={priorityStyle(pr)}>{pr}</span>
+                        <span style={statusStyle(st)}>{st}</span>
+                        &nbsp; <strong>Asset:</strong> {t.assetId} &nbsp;|&nbsp; <strong>Issue:</strong> {t.issue || "—"}
+                      </p>
+
+                      {atts.length > 0 && (
+                        <p style={{ marginTop: 4 }}>
+                          {atts.map((a, i) => (
+                            <span key={i} style={chip(String(a))}>{String(a)}</span>
+                          ))}
+                        </p>
+                      )}
+
+                      {ev && (
+                        <details style={{ marginTop: 6 }}>
+                          <summary style={{ cursor: "pointer", color: "#1d4ed8", fontWeight: 600 }}>Evidence</summary>
+                          <div style={{ paddingTop: 6 }}>
+                            {ev.stats && (
+                              <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: "#0f172a" }}>
+                                {"mean" in ev.stats && <li>Mean: <b>{Number(ev.stats.mean).toFixed(2)}</b> kWh</li>}
+                                {"p90" in ev.stats && <li>p90: <b>{Number(ev.stats.p90).toFixed(2)}</b> kWh</li>}
+                                {"min" in ev.stats && "max" in ev.stats && (
+                                  <li>Range: <b>{Number(ev.stats.min).toFixed(3)}</b>–<b>{Number(ev.stats.max).toFixed(3)}</b> kWh</li>
+                                )}
+                              </ul>
+                            )}
+                            {Array.isArray(ev.spikes) && ev.spikes.length > 0 && (
+                              <p style={{ fontSize: 13, color: "#0f172a", marginTop: 4 }}>
+                                Spikes:{" "}
+                                {ev.spikes.slice(0, 3).map((s, i) => (
+                                  <span key={i}>
+                                    <b>{Number(s.v ?? s.value ?? s).toFixed(3)}</b>{s.ts ? ` @ ${s.ts}` : ""}
+                                    {i < Math.min(2, ev.spikes.length - 1) ? ", " : ""}
+                                  </span>
+                                ))}
+                              </p>
+                            )}
+                            {Array.isArray(ev.kb_ids) && ev.kb_ids.length > 0 && (
+                              <p style={{ marginTop: 6 }}>
+                                {ev.kb_ids.slice(0, 6).map((k, i) => (
+                                  <span key={i} style={chip(String(k))}>{String(k)}</span>
+                                ))}
+                              </p>
+                            )}
+                            <p style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>
+                              Analyzer: {ev.analyzer || "—"} &nbsp;|&nbsp; Analyzed at: {ev.analyzedAt ? new Date(ev.analyzedAt).toISOString().replace("T", " ").replace("Z", " UTC") : "—"}
+                            </p>
+                          </div>
+                        </details>
+                      )}
+
+                      <p style={{ fontSize: "0.8rem", color: "#64748b" }}>
+                        Ticket #{t._id || "—"} created {fmtUTC(t.createdAt)}
+                      </p>
+                    </div>
+                  );
+                })
+              ) : (<p>No maintenance tickets created yet.</p>)}
+            </div>
+          </div>
+        </main>
+      )}
+    </div>
+  );
+}
+
+export default App;

@@ -1,0 +1,15 @@
+# INCIDENT REPORT #81B - 2024-11-03
+
+ASSET INVOLVED: Compressor Unit Delta (meter-comp-delta)
+
+SUMMARY:
+At 04:30 UTC, Compressor Delta experienced a critical failure, resulting in a full-system shutdown of Line 2. The unit was non-operational for 18 hours, leading to significant production losses.
+
+PRECURSOR DATA:
+Analysis of the time-series data leading up to the event showed a gradual but clear increase in power consumption over the 48-hour period prior to the failure. Energy usage increased by approximately 25% above the normal operating baseline.
+
+ROOT CAUSE ANALYSIS:
+Post-failure inspection revealed a catastrophic failure of the main drive bearing. The gradual increase in power consumption was a direct result of increased friction from the failing component. The issue was not flagged by the standard alert system, as the increase did not cross the single-event spike threshold.
+
+FINANCIAL IMPACT:
+Estimated production loss due to 18 hours of downtime: €1.2 Million.

@@ -1,0 +1,7 @@
+# Quarterly Safety Bulletin - Q3 2025
+
+This bulletin serves as a reminder of our commitment to operational safety and asset integrity.
+
+A primary focus for this quarter is the proactive monitoring of rotating equipment, including pumps and compressors. Operating assets outside of their designated performance parameters, even for short periods, can lead to accelerated wear and create significant safety risks.
+
+All site managers must ensure that any alerts related to abnormal energy consumption are investigated within 24 hours. A gradual increase in power draw is often a leading indicator of a future mechanical failure. Proactive maintenance based on this data is not just about efficiency; it is a critical component of our safety strategy.

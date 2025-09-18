@@ -1,0 +1,12 @@
+{
+    "name": "ExportRawToFabric",
+    "version": "1.0.0",
+    "main": "index.js",
+    "type": "commonjs",
+    "dependencies": {
+      "@azure/identity": "^4.5.0",
+      "@azure/storage-file-datalake": "^12.16.0",
+      "mongodb": "^6.6.0"
+    }
+  }
+  
