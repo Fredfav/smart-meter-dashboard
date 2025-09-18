@@ -1,182 +1,194 @@
-Leafy Smart Meters - Azure, MongoDB & Generative AI
-This project demonstrates a complete, end-to-end IoT data pipeline with an integrated AI analyst, built on Microsoft Azure and MongoDB Atlas. It simulates real-time data from multiple oil and gas assets, ingests it through a scalable cloud infrastructure, stores it in a time-series database, and visualizes it on a dynamic web dashboard that includes AI-powered operational insights.
+# Smart Meter Dashboard (Azure)
 
-This guide provides the complete instructions to build, deploy, and run the entire solution from start to finish.
+A lightweight demo that streams energy-meter data into Azure, visualizes it in a React dashboard, and lets an **AI Field Operations Agent** propose and execute actions (e.g., reduce load, open a maintenance ticket). The UI also surfaces predictive-maintenance alerts with a one-click drawer to approve actions and create tickets.
 
-Features
-Real-time Data Ingestion: Scalable data pipeline using Azure IoT Hub and Stream Analytics.
+---
 
-Time-Series Storage: Efficiently stores detailed operational data in a MongoDB Atlas time-series collection.
+## Executive Summary
 
-Serverless Backend: A suite of Azure Functions handles data storage (DataSink), data retrieval (GetMeterData, GetMeterList), and AI analysis (AnalyzeData).
+This demo shows an integrated, **agent-driven** approach to predictive maintenance that moves operations from reactive firefighting to proactive optimization. Outcomes targeted: **faster Mean Time To Action (MTTA)**, **safe load‑reduction protocols**, and a **complete audit trail** through an integrated ticketing system.
 
-Dynamic Frontend: A React-based dashboard visualizes multi-asset data in real-time with color-coded lines for each asset.
+---
 
-Interactive Filtering: The dashboard allows users to filter data by a specific asset via a dropdown and select different time ranges (Day, Hour, Realtime).
+## Why This Matters
 
-AI Operations Analyst: An "Analyze & Advise" button sends the live data to a gpt-4o model in Azure AI Foundry to generate instant, expert-level operational analysis and recommendations.
+Energy and industrial operators drown in noisy telemetry, missing early warnings and reacting late. Here we automate the full loop:
 
-Architecture
-A Python Simulator generates realistic readings for five distinct oil and gas assets, randomly injecting anomalies to create dynamic scenarios.
+**Detect anomalies → Explain root causes → Propose solutions → Execute safely → Report outcomes**
 
-Azure IoT Hub receives the messages from the simulator.
+Operational requirements addressed: multi‑metric risk assessment, explainable AI‑driven actions, and a unified system of record for compliance and efficiency.
 
-Azure Stream Analytics forwards the messages to the DataSink function.
+---
 
-The DataSink Azure Function correctly formats the data for a time-series collection and inserts it into MongoDB Atlas.
+## Live UI Overview
 
-A React Frontend application first calls GetMeterList to populate an asset filter. It then calls GetMeterData every 5 seconds to display the live chart.
+- **Time‑Series Visualization** — Real‑time chart with optional **Curated (filled)** overlay for gap‑filled, quality‑assured visuals.  
+- **AI Field Operations Agent Panel** — Analyze current conditions → Generate action plan → Approve & Execute with one click.  
+- **PM Alert System** — Red notification bell opens a side drawer with predictive‑maintenance alerts and recommendations.  
+- **Technical Stack** — React frontend, Chart.js visualization, configurable API endpoints, and “Open in Fabric” deep link for reporting.
 
-When the user clicks "Analyze & Advise", the frontend sends the current chart data to the AnalyzeData Azure Function.
+---
 
-The AnalyzeData function sends the data with a detailed prompt to a gpt-4o model hosted in Azure AI Foundry (Azure OpenAI).
+## The Two Agents
 
-The AI model returns a natural language analysis, which is displayed on the dashboard.
+### 1) Field Operations Agent (pull model)
 
-Prerequisites
-An active Azure Account subscription.
+A human‑in‑the‑loop workflow for on‑demand analysis and action planning.
 
-A MongoDB Atlas Account (free-tier is sufficient).
+1. **Analyze Phase** — `POST /api/AutonomousAgent` with `allowActions=false` for risk assessment only.  
+2. **Plan Generation** — AI proposes evidence‑based actions from live telemetry + historical patterns.  
+3. **Approve & Execute** — On approval (`allowActions=true`), backend triggers **Control Simulator** and **Create Maintenance Ticket** functions and returns status.
 
-Node.js and npm, Python, the Azure Functions Core Tools, and the Azure CLI installed locally.
+### 2) Predictive Maintenance Supervisor (push model)
 
-Part 1: Backend Setup
-Step 1: Configure MongoDB Atlas
-Create a Cluster: In MongoDB Atlas, create a new free-tier (M0) cluster.
+A proactive watchdog that scans the fleet and raises actionable alerts.
 
-Create a Database and Collection:
+- **Continuous Scanning** — Timer jobs call `/api/pmfeatures` across meters and evaluate risk thresholds.  
+- **Alert Generation** — High/Critical conditions call `/api/createmaintenancealert` with an evidence package.  
+- **Interactive Response** — UI polls `/api/getalerts`; the bell opens the PM drawer for review.  
+- **Execution & Tracking** — Approvals call `/api/executealertplan` which orchestrates **ControlSimulator** + **CreateMaintenanceTicket** with full audit trail.
 
-Create a database named leafy_smart_meters.
+---
 
-Create a collection named meter_readings.
+## System Architecture (at a glance)
 
-Important: Set the collection type to Time Series and the "Time field" to EventProcessedUtcTime.
+**Data Flow**
+- IoT telemetry → MongoDB Atlas collections  
+- Timer jobs → predictive analysis  
+- Agent APIs → control actions  
+- Audit trail → Microsoft Fabric Lakehouse / Power BI
 
-Create a Database User with read/write access to the database.
+**Benefits**
+- **REAL‑TIME** — Atlas time‑series + Azure AI Foundry agents turn fresh signals into actions in seconds.  
+- **AGILE** — Schema‑flexible Atlas, compose new Foundry tools and policies without rewrites.  
+- **INTEGRATED** — MongoDB Atlas ↔ Microsoft Fabric ↔ Azure AI Foundry, **zero‑ETL to OneLake** with AI grounded in live data.  
+- **SECURE** — Atlas encryption & RBAC, Fabric governance, and Foundry guardrails with end‑to‑end audit.  
+- **EVERYWHERE** — Azure’s footprint + Atlas on Azure for edge sites to multi‑region scale.
 
-Configure Network Access to "Allow Access From Anywhere" (0.0.0.0/0).
+---
 
-Get Your Connection String (Drivers -> Node.js) and replace <password> with your user's password.
+## Data Resilience: Curated Overlay
 
-Step 2: Set Up Azure Resources
-Create a new Resource Group.
+A short‑gap filling algorithm maintains analytical continuity without hiding data quality:
 
-Create an IoT Hub and add a Device inside it. Copy the device's Primary Connection String.
+- **Sampling Analysis** — Learns expected sampling intervals to detect real gaps.  
+- **Smart Interpolation** — Fills **only short gaps** (configurable threshold).  
+- **Quality Flagging** — All interpolated points are marked with quality indicators.  
+- **Implementation Tip** — A timer job can rebuild the last 15 minutes of curated data into a dedicated collection for the dashboard overlay.
 
-Create a Function App using the Node.js runtime.
+---
 
-Create a Stream Analytics Job.
+## Action Plan Cards (UX)
 
-Create an Azure AI Foundry resource (also called Azure AI resource).
+Standardized cards for both agents:
 
-Step 3: Deploy the Backend Code
-This is the final, working deployment method. It is critical to follow these steps precisely.
+- **Reduce Load Control** — Sets target meter to ~**25% capacity** for **2–5 minutes** to stabilize safely.  
+- **Create Maintenance Ticket** — High/Critical priority with numeric evidence and links to docs/KB.  
+- **Execution Feedback** — Real‑time status pills, HTTP status codes, and raw JSON responses inline for auditability.
 
-Update Connection String: In all four function folders (DataSink, GetMeterData, GetMeterList, AnalyzeData), open the index.js file and paste your complete MongoDB Atlas connection string into the uri constant.
+---
 
-Install Dependencies Locally (Inside Each Folder): For each of the four function folders, you must install its specific dependencies inside its own folder. Run the following commands from the root of functions-project:
+## System of Record
 
-# For the three data functions
-cd DataSink && npm install mongodb && cd ..
-cd GetMeterData && npm install mongodb && cd ..
-cd GetMeterList && npm install mongodb && cd ..
+Alerts and tickets can be unified in a single MongoDB collection with an **evidence package** (statistical analysis, anomaly spikes, analyzer timestamps, KB IDs, execution audit trail).
 
-# For the AI function
-cd AnalyzeData
-npm install @azure/openai @azure/core-auth
-cd ..
+---
 
-Deploy the Functions: From the root of your functions-project directory, run the publish command. This will deploy all four functions.
+## Demo Storyboard (suggested flow)
 
-func azure functionapp publish <Your-Function-App-Name>
+1. **Baseline & Curation** — Show normal telemetry, then toggle **Curated (filled)** to highlight gap‑filling.  
+2. **Field Ops Agent** — Run Analyze → Plan → Approve; watch cards update and actions execute.  
+3. **PM Alert Response** — Wait for bell, open drawer, review recommendations.  
+4. **Fabric Integration** — Open the Power BI report filtered to the impacted meter.  
+5. **Execution & Audit** — Approve & Execute; verify status pills and raw responses.  
+6. **System of Record** — Check the live maintenance log for the new ticket.  
+7. **Operations Overview** — Show the Power BI manager report with KPIs updated.
 
-Step 4: Configure the AI Model and Function App
-Deploy gpt-4o Model:
+---
 
-In the Azure Portal, go to your Azure AI Foundry resource and Launch Studio.
+## API the UI Expects
 
-In the AI Studio, go to My assets -> Deployments and create a new deployment.
+- `GET /api/GetMeterData?range=day|hour|realtime` — returns `raw` (and optionally `curated`) meter points.  
+- `GET /api/GetMeterList` — list of meter IDs.  
+- `POST /api/AutonomousAgent` — analysis and (on approval) execution.  
+- `GET /api/GetMaintenanceTickets` — current tickets.  
+- `GET /api/getalerts?since=ISO` — PM alerts for the bell/drawer.  
+- `POST /api/executealertplan` — execute control action(s).  
+- `POST /api/ackalert` — acknowledge an alert.  
+- `GET /api/BackfillCurated?hours=h&maxShortSteps=n[&meterId=...]` — server‑built curated overlay (UI has a local fallback).
 
-Select the gpt-4o model and give it a Deployment name (e.g., gpt4o-analyst).
+If your API runs on another host, set a runtime base once (e.g., in `index.html`):
 
-Configure the Function App:
+```html
+<script>
+  window.__API_BASE__ = "https://<your-function-app>.azurewebsites.net";
+  // Optional: if Backfill is function‑auth and needs a key
+  // window.__BACKFILL_CODE__ = "<function-or-host-key>";
+</script>
+```
 
-Go to your Function App in the Azure Portal.
+---
 
-Navigate to Settings -> Configuration.
+## Local Development
 
-Get your credentials from your Azure AI Foundry resource's main "Keys and Endpoint" page (under the "OpenAI" tab).
+```bash
+npm install
+npm run dev          # or: npm run build && npm run preview
+```
 
-Add these three Application Settings:
+The “Open in Fabric” button uses your Fabric workspace ID; adjust in code if needed.
 
-AZURE_OPENAI_ENDPOINT: Your "Language APIs" endpoint URL.
+---
 
-AZURE_OPENAI_KEY: One of the keys.
+## Azure Deployment (Static Web Apps)
 
-AZURE_OPENAI_DEPLOYMENT_NAME: The deployment name you just created (e.g., gpt4o-analyst).
+1. Connect GitHub → Azure Static Web Apps  
+   - **App location:** `/` (or your frontend subfolder)  
+   - **Build output:** `dist` (Vite) or `build` (CRA)  
+   - **API location:** `/api` if Functions live in this repo; otherwise leave blank.
+2. Add `staticwebapp.config.json` for SPA routing (and optional API proxy):
 
-Click Save.
+```json
+{
+  "navigationFallback": { "rewrite": "/index.html" },
+  "routes": [
+    { "route": "/api/*", "rewrite": "https://<your-function-app>.azurewebsites.net/api/*" }
+  ]
+}
+```
 
-Step 5: Configure Stream Analytics
-Input: In your Stream Analytics job, set the Input to your IoT Hub.
+You can also run cross‑origin by setting `window.__API_BASE__` and enabling CORS on the API.
 
-Output: Set the Output to your DataSink Azure Function.
+---
 
-Query: Use SELECT * INTO [your-output] FROM [your-input]
+## IoT Simulator (Python)
 
-Start the Stream Analytics job.
-
-Part 2: Simulator and Frontend Setup
-Step 1: Run the Python Simulator
-Navigate to the Simulator directory.
-
-Install the dependency: pip install azure-iot-device
-
-Set the environment variable for your device's connection string:
-
-export IOTHUB_DEVICE_CONNECTION_STRING="<Your_IoT_Hub_Device_String>"
-
-Run the script. It will now send batches of data for 5 distinct assets and randomly inject anomalies.
-
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install azure-iot-device
+export IOTHUB_DEVICE_CONNECTION_STRING="<device connection string>"
 python smart_meter_simulator.py
+```
 
-Step 2: Run the React Frontend
-Create the Project:
+Emits realistic kWh and O&G metrics with occasional spikes, oscillations (cavitation/slugging), and natural missing intervals. Sends messages with content type/encoding and helpful custom properties (`meterId`, `schema`). Keep credentials in env vars—**never** in code.
 
-npm create vite@latest frontend -- --template react
+---
 
-Navigate and Install Dependencies:
+## Environment Knobs (Frontend)
 
-cd frontend
-npm install react-chartjs-2 chart.js chartjs-adapter-date-fns
+- `window.__API_BASE__` — set when UI and API are on different hosts.  
+- `window.__BACKFILL_CODE__` — optional key for Backfill endpoint.
 
-Create the Proxy Config: In the root of your frontend folder, create vite.config.js. This is essential to prevent browser security (CORS) errors.
+---
 
-import { defineConfig } from 'vite'
-import react from '@vitejs/plugin-react'
+## Repo Hygiene / CI Hints
 
-export default defineConfig({
-  plugins: [react()],
-  server: {
-    proxy: {
-      '/api': {
-        target: 'https://<Your-Function-App-Name>.azurewebsites.net',
-        changeOrigin: true,
-      },
-    }
-  }
-})
+- Commit a `.env.example`; ignore `.env` and any secrets.  
+- Suggested scanners in CI: gitleaks, npm audit / pip‑audit, eslint, bandit, hadolint, tfsec.  
+- Exclude `node_modules` when linting third‑party Dockerfiles.
 
-Remember to replace <Your-Function-App-Name> with your actual function app's name.
+---
 
-Add the Application Code:
+## License
 
-Replace the contents of src/App.jsx with the final frontend code that includes the AI panel.
-
-Delete all content from src/index.css.
-
-Run the Frontend Server:
-
-npm run dev
-
-Open the http://localhost:5173 URL in your browser. The complete dashboard will now be live.
+MIT (or update to your preferred license).
