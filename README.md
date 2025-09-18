@@ -174,21 +174,6 @@ Emits realistic kWh and O&G metrics with occasional spikes, oscillations (cavita
 
 ---
 
-## Environment Knobs (Frontend)
-
-- `window.__API_BASE__` — set when UI and API are on different hosts.  
-- `window.__BACKFILL_CODE__` — optional key for Backfill endpoint.
-
----
-
-## Repo Hygiene / CI Hints
-
-- Commit a `.env.example`; ignore `.env` and any secrets.  
-- Suggested scanners in CI: gitleaks, npm audit / pip‑audit, eslint, bandit, hadolint, tfsec.  
-- Exclude `node_modules` when linting third‑party Dockerfiles.
-
----
-
 ## License
 
 MIT (or update to your preferred license).
