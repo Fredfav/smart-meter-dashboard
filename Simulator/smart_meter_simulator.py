@@ -34,8 +34,7 @@ logging.getLogger("azure.iot.device").setLevel(logging.WARNING)
 # =========================
 # Config (env overridable)
 # =========================
-#IOTHUB_DEVICE_CONNECTION_STRING = os.getenv("IOTHUB_DEVICE_CONNECTION_STRING", "")
-IOTHUB_DEVICE_CONNECTION_STRING = "HostName=EnergyIotHub17649.azure-devices.net;DeviceId=meter-sim-1;SharedAccessKey=nRPlUtQ3TNBgl5bAFosnCYgvtBDJ0jAfmndTd74Bb6U="
+IOTHUB_DEVICE_CONNECTION_STRING = os.getenv("IOTHUB_DEVICE_CONNECTION_STRING", "")
 if not IOTHUB_DEVICE_CONNECTION_STRING:
     print("ERROR: IOTHUB_DEVICE_CONNECTION_STRING not set", file=sys.stderr)
     sys.exit(1)

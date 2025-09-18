@@ -7,9 +7,10 @@ from openai import AzureOpenAI
 # to bypass the broken .env file loading.
 #
 # PASTE YOUR CREDENTIALS HERE:
-MONGO_URI = "mongodb+srv://appUser:mongodb@azureai.cq31q.mongodb.net/?retryWrites=true&w=majority&appName=AzureAI"
-AZURE_OPENAI_ENDPOINT = "https://leafy-meters-oai-ff.openai.azure.com/"
-AZURE_OPENAI_KEY = "Cwwp1pSUKHfVD6C83Mlb2aNZK8nCkB6s9nnEgF1cz9rmZx9KJXdpJQQJ99BIACYeBjFXJ3w3AAAAACOGxd8N"
+MONGO_URI = os.getenv("MONGO_URI")
+AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT")
+AZURE_OPENAI_KEY = os.getenv("AZURE_OPENAI_KEY")
+
 EMBEDDING_DEPLOYMENT_NAME = "text-embedding-ada-002"
 
 # --- DO NOT CHANGE ANYTHING BELOW THIS LINE ---
