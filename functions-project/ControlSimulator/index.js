@@ -27,7 +27,7 @@ try {
 }
 
 // ---- Settings ----
-const IOTHUB_CONNECTION_STRING = process.env.IOTHUB_CONNECTION_STRING;
+const IOTHUB_CONNECTION_STRING = process.env.IOTHUB_CONNECTION_STRING_2;
 const CONTROL_DEVICE_ID        = process.env.CONTROL_DEVICE_ID; // the DeviceId the Python sim connects with
 
 // Promisified helpers

@@ -18,6 +18,8 @@ import PmAlertPanel from "./pm-alert/PmAlertPanel";
 import { usePmAlertFeed } from "./pm-alert/usePmAlertFeed";
 import ErrorBoundary from "./pm-alert/ErrorBoundary";
 
+import { API_BASE, getJson } from './api'
+
 ChartJS.register(
   CategoryScale,
   LinearScale,
@@ -35,6 +37,9 @@ const METER_LIST_API_URL = "/api/GetMeterList";
 const AGENT_API_URL = "/api/AutonomousAgent";
 const TICKETS_API_URL = "/api/GetMaintenanceTickets";
 
+//const API = import.meta.env.VITE_API_BASE_URL;
+//const resp = await fetch(`${API}/ControlSimulator`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+
 // === Fabric workspace link ===
 const FABRIC_WORKSPACE_ID = "50f175c0-98c3-4f45-bc51-09f28b39ea04";
 const openFabric = () =>
@@ -48,7 +53,7 @@ const openFabric = () =>
 //   window.__API_BASE__ = "https://<yourapp>.azurewebsites.net"
 // If Backfill is authLevel:function and needs a key:
 //   window.__BACKFILL_CODE__ = "<function-or-host-key>"
-const API_BASE = (window.__API_BASE__ ? String(window.__API_BASE__).replace(/\/$/, "") : "");
+//const API_BASE = (window.__API_BASE__ ? String(window.__API_BASE__).replace(/\/$/, "") : "");
 
 // === Visual ===
 const CHART_COLORS = ["#2563eb", "#db2777", "#f97316", "#16a34a", "#7c3aed", "#ca8a04"];

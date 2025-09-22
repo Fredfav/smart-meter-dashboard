@@ -85,4 +85,4 @@ logs/
 .sass-cache/
 .parcel-cache/
 .serverless/
-.docusaurus/
+.docusaurus/frontend/env.dev

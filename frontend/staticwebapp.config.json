@@ -1,10 +1,14 @@
 {
-  "navigationFallback": { "rewrite": "/index.html" },
-  "responseOverrides": {
-    "401": { "rewrite": "/index.html" },
-    "404": { "rewrite": "/index.html" }
-  },
+  "navigationFallback": { "rewrite": "/index.html", "exclude": ["/assets/*", "/api/*"] },
+  "routes": [
+    {
+      "route": "/api/*",
+      "rewrite": "https://leafy-smart-meters-ff.azurewebsites.net/api/*",
+      "allowedRoles": ["anonymous"],
+      "headers": { "x-swa-api-proxy": "true" }   
+    }
+  ],
   "globalHeaders": {
-    "Cache-Control": "public, max-age=300"
+    "cache-control": "no-store"                 
   }
 }
