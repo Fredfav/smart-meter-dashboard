@@ -36,9 +36,7 @@ const DATA_API_URL = "/api/GetMeterData";
 const METER_LIST_API_URL = "/api/GetMeterList";
 const AGENT_API_URL = "/api/AutonomousAgent";
 const TICKETS_API_URL = "/api/GetMaintenanceTickets";
-
-//const API = import.meta.env.VITE_API_BASE_URL;
-//const resp = await fetch(`${API}/ControlSimulator`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+const PAD_BALANCE_API_URL = "/api/GetPadBalance"; // NEW
 
 // === Fabric workspace link ===
 const FABRIC_WORKSPACE_ID = "50f175c0-98c3-4f45-bc51-09f28b39ea04";
@@ -48,12 +46,6 @@ const openFabric = () =>
     "_blank",
     "noopener,noreferrer"
   );
-
-// If your UI runs on a different origin than your Function App, set this once in the console:
-//   window.__API_BASE__ = "https://<yourapp>.azurewebsites.net"
-// If Backfill is authLevel:function and needs a key:
-//   window.__BACKFILL_CODE__ = "<function-or-host-key>"
-//const API_BASE = (window.__API_BASE__ ? String(window.__API_BASE__).replace(/\/$/, "") : "");
 
 // === Visual ===
 const CHART_COLORS = ["#2563eb", "#db2777", "#f97316", "#16a34a", "#7c3aed", "#ca8a04"];
@@ -67,7 +59,7 @@ const styles = {
     margin: "auto",
     backgroundColor: "#f9f9f9",
   },
-  header: { marginBottom: "2rem", borderBottom: "1px solid #ddd", paddingBottom: "1rem" },
+  header: { marginBottom: "1.25rem", borderBottom: "1px solid #ddd", paddingBottom: "1rem" },
   title: { fontSize: "2.25rem", fontWeight: 700 },
   controlsCard: {
     backgroundColor: "white",
@@ -75,7 +67,7 @@ const styles = {
     borderRadius: "0.75rem",
     border: "1px solid #e2e8f0",
     boxShadow: "0 1px 3px 0 rgba(0, 0, 0, 0.05)",
-    marginBottom: "2rem",
+    marginBottom: "1.25rem",
     display: "grid",
     gridTemplateColumns: "1fr 1fr",
     gap: "1.5rem",
@@ -104,7 +96,7 @@ const styles = {
   chartContainer: { position: "relative", height: "50vh" },
   ticketsCard: {
     gridColumn: "1 / -1",
-    border: "1px solid #ddd",   // 👈 fixed invalid quotes
+    border: "1px solid #ddd",
     borderRadius: "8px",
     padding: "1.5rem",
     backgroundColor: "white",
@@ -126,6 +118,7 @@ const styles = {
   radioLabel: { marginLeft: "0.5rem", cursor: "pointer", textTransform: "capitalize" },
 };
 
+// ===== Small UI helpers =====
 const tag = (text, bg, fg) => ({
   display: "inline-block",
   padding: "2px 8px",
@@ -164,6 +157,92 @@ const chip = (text) => ({
   color: "#0f172a",
   textDecoration: "none",
 });
+
+// ===== New: Story Beat strip (always-on context) =====
+function StoryBeatStrip({ fleetSummary, lastAction }) {
+  const box = {
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+    background: "#ffffff",
+    border: "1px solid #e2e8f0",
+    padding: "8px 12px",
+    borderRadius: 8,
+    boxShadow: "0 1px 2px rgba(0,0,0,0.03)",
+    fontSize: 13,
+    color: "#0f172a",
+  };
+  return (
+    <div style={box} title="Fleet status / last action">
+      <span>Now:</span>
+      <span style={chip("x")}>{fleetSummary}</span>
+      {lastAction && (
+        <span style={{ opacity: 0.9 }}>
+          Last action: <b>{lastAction.text}</b> · {lastAction.when}
+        </span>
+      )}
+    </div>
+  );
+}
+
+// ===== New: Pad Balance mini + drawer =====
+const balanceColors = {
+  OK: { bg: "#ecfdf5", fg: "#065f46", bd: "#86efac" },
+  WATCH: { bg: "#fffbeb", fg: "#92400e", bd: "#fcd34d" },
+  IMBALANCE: { bg: "#fee2e2", fg: "#991b1b", bd: "#fca5a5" },
+};
+function PadBalanceMini({ padId, deltaPct, status, onOpen }) {
+  const st = balanceColors[status || "OK"];
+  const card = {
+    background: st.bg, color: st.fg, border: `1px solid ${st.bd}`,
+    padding: "6px 10px", borderRadius: 8, fontSize: 13, display: "flex", alignItems: "center", gap: 8
+  };
+  const icon = status === "OK" ? "✅" : status === "WATCH" ? "⚠️" : "🟥";
+  return (
+    <button onClick={onOpen} style={{ ...card, cursor: "pointer" }}>
+      <span>{icon}</span>
+      <span><b>Pad-{padId}</b> balance: <b>{status}</b> (Δ {Number(deltaPct ?? 0).toFixed(1)}%)</span>
+    </button>
+  );
+}
+
+const fmtPower = (v) => {
+  if (v == null) return "—";
+  const x = Number(v);
+  if (!Number.isFinite(x)) return "—";
+  if (x >= 1000) return `${(x/1000).toFixed(1)} MW`;
+  return `${x.toFixed(0)} kW`;
+};
+
+function PadBalanceDrawer({ open, onClose, model }) {
+  if (!open) return null;
+  const s = model?.summary || {};
+  return (
+    <div style={{
+      position:"fixed", top:0, right:0, width: 420, height:"100vh",
+      background:"white", borderLeft:"1px solid #e5e7eb", boxShadow:"-8px 0 16px rgba(0,0,0,0.05)",
+      padding:16, zIndex:1000
+    }}>
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:10 }}>
+        <h3 style={{ margin:0 }}>{String(model?.padId || "").toUpperCase()} · Energy Reconciliation</h3>
+        <button onClick={onClose} style={{ border:"1px solid #cbd5e1", background:"white", borderRadius:6, padding:"4px 8px" }}>✕</button>
+      </div>
+      <p style={{ marginTop:0, color:"#334155" }}>
+        Window: {model?.window || "15m"} · Δ = <b>{Number(model?.delta_pct ?? 0).toFixed(1)}%</b> · Status: <b>{model?.status}</b>
+      </p>
+      <ul style={{ lineHeight:1.6, color:"#0f172a" }}>
+        <li>Inlet power (avg): <b>{fmtPower(s.E_in_kW)}</b></li>
+        <li>Allocated (avg): <b>{fmtPower(s.E_lifted_kW)}</b></li>
+        <li>Losses (avg): heat <b>{fmtPower(s.E_loss_heat_kW)}</b>, vents <b>{fmtPower(s.E_loss_vents_kW)}</b></li>
+        <li>Residual (Δ): <b>{fmtPower(s.E_residual_kW)}</b></li>
+        <p style={{ fontSize:12, color:"#64748b" }}>Δ = |Inlet − Allocated| / Inlet (computed on energy; kW shown are window averages)</p>
+      </ul>
+      <p style={{ fontSize:12, color:"#64748b" }}>Δ = |Inlet − Allocated| / Inlet</p>
+      <p><a href="#" onClick={(e)=>{e.preventDefault(); window.open("https://app.fabric.microsoft.com/","_blank");}}>Open Fabric / Power BI report →</a></p>
+      {/* You can add a tiny stacked bar or timeline here later */}
+    </div>
+  );
+}
 
 // ===== Plan icons =====
 const StepIcon = ({ t }) => (
@@ -425,7 +504,6 @@ function buildCuratedLocal(rawPoints, stepSec, maxSteps = 12) {
 function App() {
   const [meterData, setMeterData] = useState([]);
   const [curatedData, setCuratedData] = useState([]);
-  // Pinned curated overlay that survives auto-refresh while the toggle is ON
   const [curatedPinned, setCuratedPinned] = useState([]);
   const keyOf = (d) => `${d.meter_id}|${new Date(d.timestamp).getTime()}`;
   const mergeCurated = (prev, incoming) => {
@@ -447,6 +525,12 @@ function App() {
   const [showCurated, setShowCurated] = useState(false);
   const [buildingCurated, setBuildingCurated] = useState(false);
   const [buildMsg, setBuildMsg] = useState("");
+
+  // NEW: Story Beat + Pad balance state
+  const [lastAction, setLastAction] = useState(null);
+  const [padId, setPadId] = useState("3"); // default pad; change if your API returns a pad list
+  const [padBalance, setPadBalance] = useState(null);
+  const [padDrawerOpen, setPadDrawerOpen] = useState(false);
 
   const { alerts, latest, count, hasAlert, refresh, markSeen } = usePmAlertFeed(API_BASE, 15000);
   const [pmOpen, setPmOpen] = useState(false);
@@ -501,14 +585,11 @@ function App() {
           const raw = Array.isArray(payload) ? payload : payload?.raw || [];
           const cur = payload?.curated || [];
           setMeterData(Array.isArray(raw) ? raw : []);
-          // Preserve local overlay when server returns empty curated
           setCuratedData(prev => (Array.isArray(cur) && cur.length > 0) ? cur : prev);
-          // Pin curated when toggle is ON and server returned points
           if (showCurated && Array.isArray(cur) && cur.length > 0) {
             setCuratedPinned(prev => mergeCurated(prev, cur));
           }
         } else {
-          // keep previous; do NOT wipe curated overlay on transient errors
           setMeterData(prev => prev);
         }
       } catch (e) { setError(e.message); }
@@ -518,7 +599,25 @@ function App() {
     fetchData(true);
     const id = setInterval(() => fetchData(false), 5000);
     return () => clearInterval(id);
-  }, [timeRange, showCurated]); // include toggle so we pin when it turns on
+  }, [timeRange, showCurated]);
+
+  // NEW: poll Pad Balance (every 45s)
+  useEffect(() => {
+    let stop = false;
+    const fetchPad = async () => {
+      try {
+        const q = new URLSearchParams({ padId: `pad-${padId}`, window: "15m" });
+        const res = await fetch(`${PAD_BALANCE_API_URL}?${q.toString()}`);
+        if (res.ok) {
+          const body = await res.json();
+          if (!stop) setPadBalance(body);
+        }
+      } catch {}
+    };
+    fetchPad();
+    const id = setInterval(fetchPad, 45000);
+    return () => { stop = true; clearInterval(id); };
+  }, [padId]);
 
   // Analyze (dry-run)
   const analyze = async () => {
@@ -576,6 +675,17 @@ function App() {
         history: prev?.history || body?.history || [],
       }));
 
+      // NEW: capture last action (for story beat)
+      const executed = body?.evidence?.executed_actions || [];
+      const ctl = executed.find(a => a.function === "control_simulator" && a.ok);
+      if (ctl) {
+        const pct = typeof ctl.args?.value === "number" ? Math.round(ctl.args.value * 100) : null;
+        setLastAction({
+          text: pct ? `Derate ${pct}% on ${ctl.args?.meterId || "asset"}` : `Control on ${ctl.args?.meterId || "asset"}`,
+          when: new Date().toLocaleTimeString()
+        });
+      }
+
       try {
         const t = await fetch(TICKETS_API_URL);
         if (t.ok) setTickets(await t.json());
@@ -604,7 +714,6 @@ function App() {
 
     try {
       const fullUrl = `${backfillUrl}?${qs.toString()}${code}`;
-      console.log("[BuildCurated] calling:", fullUrl);
       const resp = await fetch(fullUrl, { method: "GET" });
       if (!resp.ok) throw new Error(`Backfill ${resp.status}`);
 
@@ -626,7 +735,6 @@ function App() {
         setBuildMsg("Curated built (refresh pending)");
       }
     } catch (e) {
-      console.warn("[BuildCurated] server build failed; local overlay:", e?.message || e);
       try {
         const raw = selectedMeterId ? meterData.filter(d => d.meter_id === selectedMeterId) : meterData;
         const pts = raw.map(r => ({ x:new Date(r.timestamp), y:r.kilowatt_hours })).sort((a,b)=>a.x-b.x);
@@ -650,7 +758,6 @@ function App() {
       ? meterData.filter((d) => d.meter_id === selectedMeterId)
       : meterData;
 
-    // Prefer pinned curated when ON; fall back to curatedData if pinned empty
     const curSource = showCurated
       ? (curatedPinned.length ? curatedPinned : curatedData)
       : [];
@@ -660,7 +767,6 @@ function App() {
           : curSource)
       : [];
 
-    // group raw by meter
     const groupRaw = (arr) =>
       arr.reduce((acc, r) => {
         (acc[r.meter_id] = acc[r.meter_id] || []).push({
@@ -671,7 +777,6 @@ function App() {
       }, {});
     const gRaw = groupRaw(base);
 
-    // RAW: insert null breakers so holes are visible when curated is OFF
     const ds = [];
     Object.keys(gRaw).forEach((id, i) => {
       const sorted = gRaw[id].sort((a,b)=>a.x-b.x);
@@ -680,7 +785,7 @@ function App() {
       ds.push({
         label: id,
         data: withBreaks,
-        spanGaps: false, // 👈 show holes
+        spanGaps: false,
         borderColor: CHART_COLORS[i % CHART_COLORS.length],
         backgroundColor: `${CHART_COLORS[i % CHART_COLORS.length]}1A`,
         fill: true,
@@ -689,7 +794,6 @@ function App() {
       });
     });
 
-    // CURATED: dotted overlay when ON
     if (showCurated) {
       const groupCur = (arr) =>
         arr.reduce((acc, r) => {
@@ -741,27 +845,47 @@ function App() {
     .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
   const fmtUTC = (ts) => ts ? new Date(ts).toISOString().replace("T", " ").replace("Z", " UTC") : "—";
 
+  // Build small fleet summary for the story beat
+  const fleetSummary = (() => {
+    const crit = (alerts || []).filter(a => String(a.level || "").toLowerCase() === "critical").length;
+    const watch = (alerts || []).filter(a => String(a.level || "").toLowerCase() !== "critical").length;
+    const todayProtected = 0; // wire to a backend KPI if you want; left 0 for now
+    return `${crit} critical | ${watch} watch | $${todayProtected} protected`;
+  })();
+
   return (
     <div style={styles.container}>
       <header
         style={{
           background: "#f3f4f6",
-          padding: "18px 20px",
-          display: "flex",
+          padding: "14px 16px",
+          display: "grid",
+          gridTemplateColumns: "1fr auto auto",
           alignItems: "center",
-          justifyContent: "space-between"
+          gap: 12
         }}
       >
         <h1 style={{ margin: 0 }}>Smart Meter Dashboard</h1>
-        <div style={{ display: "flex", alignItems: "center" }}>
-          <AlertBellInline
-            hasAlert={hasAlert}
-            count={count}
-            onClick={openDrawer}
+
+        {/* NEW: Story Beat strip */}
+        <StoryBeatStrip fleetSummary={fleetSummary} lastAction={lastAction} />
+
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {/* NEW: Pad Balance mini */}
+          <PadBalanceMini
+            padId={String(padId)}
+            deltaPct={padBalance?.delta_pct}
+            status={padBalance?.status || "OK"}
+            onOpen={() => setPadDrawerOpen(true)}
           />
+          <AlertBellInline hasAlert={hasAlert} count={count} onClick={openDrawer} />
         </div>
       </header>
-      {/* Panel once at root */}
+
+      {/* Pad Balance drawer */}
+      <PadBalanceDrawer open={padDrawerOpen} onClose={() => setPadDrawerOpen(false)} model={padBalance} />
+
+      {/* Alert Panel (unchanged) */}
       {pmOpen && alerts && alerts.length > 0 && (
         <ErrorBoundary>
           <PmAlertPanel
@@ -775,7 +899,6 @@ function App() {
           />
         </ErrorBoundary>
       )}
-
 
       <div style={styles.controlsCard}>
         <div>
