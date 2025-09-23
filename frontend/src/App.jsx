@@ -238,6 +238,59 @@ function PadBalanceDrawer({ open, onClose, model }) {
         <p style={{ fontSize:12, color:"#64748b" }}>Δ = |Inlet − Allocated| / Inlet (computed on energy; kW shown are window averages)</p>
       </ul>
       <p style={{ fontSize:12, color:"#64748b" }}>Δ = |Inlet − Allocated| / Inlet</p>
+      {/* Stacked bar (energy over window) */}
+      <div style={{ marginTop:12 }}>
+        <div style={{ fontSize:12, color:"#64748b", marginBottom:4 }}>Energy In vs Allocations (window)</div>
+        {(() => {
+          const s = model?.summary || {};
+          const inKWh = (s.E_in_kWh ?? 0);
+          const heat = (s.E_loss_heat_kWh ?? 0), vents = (s.E_loss_vents_kWh ?? 0), recy = (s.E_recycle_kWh ?? 0);
+          const alloc = (s.E_lifted_kWh ?? 0);
+          const total = Math.max(inKWh, 1e-6);
+          const w = (x) => `${Math.max(1, Math.round((x/total)*100))}%`;
+          return (
+            <div style={{ border:"1px solid #e5e7eb", borderRadius:6, overflow:"hidden", height:16, display:"flex" }}>
+              <div title={`Allocated ${alloc.toFixed(1)} kWh`} style={{ width:w(alloc), background:"#10b981" }} />
+              <div title={`Recycle ${recy.toFixed(1)} kWh`}   style={{ width:w(recy),  background:"#06b6d4" }} />
+              <div title={`Heat ${heat.toFixed(1)} kWh`}      style={{ width:w(heat),  background:"#f59e0b" }} />
+              <div title={`Vents ${vents.toFixed(1)} kWh`}    style={{ width:w(vents), background:"#ef4444" }} />
+            </div>
+          );
+        })()}
+        <div style={{ fontSize:11, color:"#64748b", marginTop:4 }}>
+          <span style={{ color:"#10b981" }}>■ Allocated</span>&nbsp;
+          <span style={{ color:"#06b6d4" }}>■ Recycle</span>&nbsp;
+          <span style={{ color:"#f59e0b" }}>■ Heat</span>&nbsp;
+          <span style={{ color:"#ef4444" }}>■ Vents</span>
+        </div>
+      </div>
+
+      {/* Last 10 buckets */}
+      {Array.isArray(model?.series) && model.series.length > 0 && (
+        <div style={{ marginTop:14 }}>
+          <div style={{ fontSize:12, color:"#64748b", marginBottom:4 }}>Last {Math.min(10, model.series.length)} buckets</div>
+          <table style={{ width:"100%", borderCollapse:"collapse", fontSize:12 }}>
+            <thead>
+              <tr style={{ textAlign:"left", color:"#334155" }}>
+                <th style={{ borderBottom:"1px solid #e5e7eb", padding:"4px 0" }}>Time (UTC)</th>
+                <th style={{ borderBottom:"1px solid #e5e7eb", padding:"4px 0" }}>Inlet (kW)</th>
+                <th style={{ borderBottom:"1px solid #e5e7eb", padding:"4px 0" }}>Allocated (kW)</th>
+                <th style={{ borderBottom:"1px solid #e5e7eb", padding:"4px 0" }}>Δ%</th>
+              </tr>
+            </thead>
+            <tbody>
+              {model.series.slice(-10).map((r,i)=>(
+                <tr key={i}>
+                  <td style={{ borderBottom:"1px solid #f1f5f9", padding:"4px 0" }}>{new Date(r.ts).toISOString().slice(11,19)}Z</td>
+                  <td style={{ borderBottom:"1px solid #f1f5f9", padding:"4px 0" }}>{Math.round(r.E_in_kW)}</td>
+                  <td style={{ borderBottom:"1px solid #f1f5f9", padding:"4px 0" }}>{Math.round(r.E_alloc_kW)}</td>
+                  <td style={{ borderBottom:"1px solid #f1f5f9", padding:"4px 0" }}>{Number(r.delta_pct).toFixed(1)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <p><a href="#" onClick={(e)=>{e.preventDefault(); window.open("https://app.fabric.microsoft.com/","_blank");}}>Open Fabric / Power BI report →</a></p>
       {/* You can add a tiny stacked bar or timeline here later */}
     </div>
