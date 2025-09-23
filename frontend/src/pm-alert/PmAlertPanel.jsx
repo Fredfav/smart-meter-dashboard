@@ -10,7 +10,6 @@ const Box = ({ children }) => (
     {children}
   </div>
 );
-// Safe stringify to avoid blanking the page on circular/BigInt payloads
 function safeStringify(obj) {
   try {
     const seen = new WeakSet();
@@ -31,7 +30,7 @@ function safeStringify(obj) {
   }
 }
 
-/* ---------- plan cards (also show results inside) ---------- */
+/* ---------- plan cards (show results inline) ---------- */
 function PlanCards({ actions, assetId, execData }) {
   let control = null, ticket = null;
   if (Array.isArray(actions)) {
@@ -59,8 +58,7 @@ function PlanCards({ actions, assetId, execData }) {
     tktRes?.response?.body?.ticketId ||
     null;
 
-  const ok = (r) => r?.response?.status >= 200 && r?.response?.status < 300;
-  const pill = (good) => (
+  const okBadge = (good) => (
     <span style={{
       marginLeft: 8, padding: "2px 8px", borderRadius: 999,
       border: `1px solid ${good ? "#86efac" : "#fecaca"}`,
@@ -69,24 +67,31 @@ function PlanCards({ actions, assetId, execData }) {
     }}>{good ? "OK" : "Error"}</span>
   );
 
+  const isOk = (r) =>
+    r?.ok === true ||
+    (typeof r?.status === "number" && r.status >= 200 && r.status < 300) ||
+    (r?.response?.status >= 200 && r?.response?.status < 300) ||
+    r?.response?.body?.success === true ||
+    r?.response?.body?.ok === true;
+
   return (
     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
       {/* Reduce Load */}
       <div style={{ background:"#e0f2fe", border:"1px solid #7dd3fc", borderRadius:10, padding:12 }}>
         <div style={{ fontWeight:900, marginBottom:4, color:"#0c4a6e" }}>
-          Reduce Load {ctlRes && pill(ok(ctlRes))}
+          Reduce Load {ctlRes && okBadge(isOk(ctlRes))}
         </div>
         <div style={{ color:"#0c4a6e" }}>
           Set <b>{ctlMeter}</b> to <b>{pct}%</b> for 2–5 minutes to stabilize.
         </div>
         {ctlRes && (
           <div style={{ marginTop: 8, fontSize: 12, color: "#0f172a" }}>
-            HTTP {ctlRes.response?.status ?? "—"}
+            {typeof ctlRes.status === "number" && <>HTTP {ctlRes.status}</>}
             {typeof ctlRes.response?.body?.success === "boolean" && <> · success: <b>{String(ctlRes.response.body.success)}</b></>}
             <details style={{ marginTop: 6 }}>
               <summary style={{ cursor: "pointer", color: "#2563eb" }}>Raw</summary>
               <pre style={{ margin: 0, marginTop: 6, fontSize: 12, overflowX: "auto" }}>
-{safeStringify(ctlRes.response?.body ?? ctlRes.response ?? {})}
+{safeStringify(ctlRes.response?.body ?? ctlRes.response ?? ctlRes)}
               </pre>
             </details>
           </div>
@@ -96,19 +101,19 @@ function PlanCards({ actions, assetId, execData }) {
       {/* Create Ticket */}
       <div style={{ background:"#ecfdf5", border:"1px solid #86efac", borderRadius:10, padding:12 }}>
         <div style={{ fontWeight:900, marginBottom:4, color:"#064e3b" }}>
-          Create Ticket {tktRes && pill(ok(tktRes))}
+          Create Ticket {tktRes && okBadge(isOk(tktRes))}
         </div>
         <div style={{ color:"#064e3b" }}>
           <b>{tPr}</b> priority with numeric evidence{tAtt.length ? <> (KB: {tAtt.join(", ")}).</> : "."}
         </div>
         {tktRes && (
           <div style={{ marginTop: 8, fontSize: 12, color: "#0f172a" }}>
-            HTTP {tktRes.response?.status ?? "—"}
+            {typeof tktRes.status === "number" && <>HTTP {tktRes.status}</>}
             {ticketId && <> · ticket: <b>{ticketId}</b></>}
             <details style={{ marginTop: 6 }}>
               <summary style={{ cursor: "pointer", color: "#2563eb" }}>Raw</summary>
               <pre style={{ margin: 0, marginTop: 6, fontSize: 12, overflowX: "auto" }}>
-{safeStringify(tktRes.response?.body ?? tktRes.response ?? {})}
+{safeStringify(tktRes.response?.body ?? tktRes.response ?? tktRes)}
               </pre>
             </details>
           </div>
@@ -118,7 +123,7 @@ function PlanCards({ actions, assetId, execData }) {
   );
 }
 
-/* ---------- main drawer ---------- */
+/* ---------- main panel ---------- */
 export default function PmAlertPanel({
   open,
   alerts = [],
@@ -126,17 +131,20 @@ export default function PmAlertPanel({
   apiBase = "",
   onClose,
   onAfterAction,
-  onIndexChange
+  onIndexChange,
+  padBalance,                 // { padId, delta_pct, status, last_reconciled_at, ... }
+  onOpenPadDrawer,            // function to open the Pad Balance drawer
+  disableBackdropClose=false  // optional: keep drawer open on backdrop click
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
   const [execData, setExecData] = useState(null);
 
   const base = apiBase ? apiBase.replace(/\/$/, "") : "";
-  const execUrl = `${base}/api/executealertplan`;
-  const ackUrl  = `${base}/api/ackalert`;
+  // NOTE: respecter la casse de vos Functions
+  const execUrl = `${base}/api/ExecuteAlertPlan`; // ajuste si besoin
+  const ackUrl  = `${base}/api/AckAlert`;         // ajuste si besoin
 
-  // Never render if no alerts
   if (!open || !alerts || alerts.length === 0) return null;
 
   const safeIndex = Math.min(Math.max(index, 0), alerts.length - 1);
@@ -172,17 +180,121 @@ export default function PmAlertPanel({
     if (!alert?._id) return;
     setBusy(true); setErr(null);
     try {
-      const res = await fetch(execUrl, {
+      const res  = await fetch(execUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: alert._id })
       });
+
       const text = await res.text();
-      let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
-      if (!res.ok) throw new Error(data?.error || `Execute failed (${res.status})`);
-      setExecData(data);     // Show results in cards
-      onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId: data.ticketId });
-    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+      let body; try { body = JSON.parse(text); } catch { body = { raw: text, status: res.status }; }
+      if (!res.ok) throw new Error(body?.error || `Execute failed (${res.status})`);
+
+      // ---- Robust normalization of executed actions ----
+
+    // ---- Robust normalization of executed actions with name fallback ----
+
+// first array we can find
+const candidateArrays = [
+  body?.evidence?.executed_actions,
+  body?.evidence?.executedActions,
+  body?.executed_actions,
+  body?.actions,
+  body?.result?.executed_actions,
+  body?.result?.actions
+];
+const rawExec = candidateArrays.find((arr) => Array.isArray(arr)) || [];
+
+// success inference (unchanged)
+const truthy = (v) =>
+  v === true || v === 1 || v === "1" ||
+  String(v).toLowerCase() === "true" ||
+  String(v).toLowerCase() === "ok" ||
+  String(v).toLowerCase() === "success" ||
+  String(v).toLowerCase() === "completed";
+
+const falsy = (v) =>
+  v === false || v === 0 || v === "0" ||
+  String(v).toLowerCase() === "false" ||
+  String(v).toLowerCase() === "fail" ||
+  String(v).toLowerCase() === "failed" ||
+  String(v).toLowerCase() === "error";
+
+const getStatus = (a) =>
+  (typeof a?.status === "number" && a.status) ||
+  (typeof a?.response?.status === "number" && a.response.status) ||
+  (typeof a?.response?.statusCode === "number" && a.response.statusCode) ||
+  (typeof a?.response?.body?.status === "number" && a.response.body.status) ||
+  undefined;
+
+const bodySaysOk = (a) => {
+  const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
+  return truthy(b.success) || truthy(b.ok) || truthy(b.executed) || truthy(b.completed);
+};
+const bodySaysFail = (a) => {
+  const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
+  return falsy(b.success) || falsy(b.ok) || falsy(b.executed) || falsy(b.completed);
+};
+const hasErrorFlag = (a) => !!(a?.error || a?.reason || a?.response?.body?.error || a?.response?.body?.message);
+
+const overallHttpOk = res.status >= 200 && res.status < 300;
+const inferOk = (a) => {
+  const st = getStatus(a);
+  if (a?.ok === true) return true;
+  if (typeof st === "number" && st >= 200 && st < 300) return true;
+  if (bodySaysOk(a)) return true;
+  if (a?.ok === false) return false;
+  if (typeof st === "number" && st >= 400) return false;
+  if (bodySaysFail(a) || hasErrorFlag(a)) return false;
+  return overallHttpOk; // ambiguous → trust overall HTTP
+};
+
+// name fallback: use proposed actions order when missing
+const proposedFns = Array.isArray(meta?.proposed) ? meta.proposed.map(p => String(p?.function || "")) : [];
+
+const norm = (a = {}, idx = 0) => {
+  const primary =
+    a.function || a.name || a.action || a.tool || a.type ||
+    a?.args?.function || a?.args?.action || "";
+
+  const fallback = proposedFns[idx] || "action";
+  const fnName = String(primary || fallback);
+
+  return {
+    function: fnName,
+    ok: inferOk(a),
+    status: getStatus(a),
+    response: a.response || (a.body ? { body: a.body } : undefined),
+    args: a.args,
+    error: a.error,
+    reason: a.reason
+  };
+};
+
+const executed_actions = rawExec.map((a, i) => norm(a, i));
+
+const ticketId =
+  body?.ticketId ||
+  body?.evidence?.ticketId ||
+  executed_actions.find((x) => x.function === "create_maintenance_ticket")?.response?.body?._id ||
+  null;
+
+setExecData({
+  ok: true,
+  status: res.status,
+  raw: body,
+  executed_actions,
+  ticketId
+});
+
+onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
+
+    } catch (e) {
+      setExecData({ ok:false, error: String(e?.message || e) });
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function dismissAlert() {
@@ -205,10 +317,41 @@ export default function PmAlertPanel({
   const hasPrev = safeIndex > 0;
   const hasNext = safeIndex + 1 < alerts.length;
 
+  const renderPadBalanceChip = () => {
+    if (!padBalance) return null;
+    const delta = Number(padBalance.delta_pct ?? 0).toFixed(1);
+    const status = String(padBalance.status || "OK");
+    const icon = status === "OK" ? "✅" : status === "WATCH" ? "⚠️" : "🟥";
+    const pad = String(padBalance.padId || "").replace(/^pad[-\s]?/i, "").toUpperCase();
+    return (
+      <div style={{ display:"flex", alignItems:"center", gap:8, marginTop:6 }}>
+        <span>Pad balance:</span>
+        <button
+          title="Δ = |Inlet energy – Allocations| / Inlet energy"
+          onClick={() => onOpenPadDrawer && onOpenPadDrawer()}
+          style={{ padding:"4px 10px", borderRadius:8, border:"1px solid #cbd5e1", background:"#f1f5f9", cursor:"pointer", fontSize:12, fontWeight:600 }}
+        >
+          {`Pad-${pad} ${status} (Δ ${delta}%)`} {icon}
+        </button>
+        <a
+          href="#"
+          onClick={(e)=>{ e.preventDefault(); onOpenPadDrawer && onOpenPadDrawer(); }}
+          style={{ color:"#1d4ed8", fontSize:12 }}
+        >
+          View reconciliation
+        </a>
+      </div>
+    );
+  };
+
   return (
     <div>
-      {/* Backdrop */}
-      <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 999 }} />
+      {/* Backdrop (optional close) */}
+      <div
+        onClick={() => { if (!disableBackdropClose && onClose) onClose(); }}
+        style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 1990 }}
+        aria-hidden="true"
+      />
       {/* Panel */}
       <aside
         style={{
@@ -219,7 +362,7 @@ export default function PmAlertPanel({
           background: "#fff",
           borderLeft: box,
           boxShadow: "-12px 0 32px rgba(0,0,0,0.08)",
-          zIndex: 1000,
+          zIndex: 2000,
           display: "flex",
           flexDirection: "column"
         }}
@@ -249,6 +392,7 @@ export default function PmAlertPanel({
             {meta?.createdAt && <> Opened <time dateTime={meta.createdAt}>{new Date(meta.createdAt).toLocaleString()}</time>.</>}
           </p>
 
+          {/* Top signals */}
           {Array.isArray(meta?.tops) && meta.tops.length > 0 && (
             <div style={{ marginBottom: 12 }}>
               <div style={{ fontSize: 12, fontWeight: 600, color: "#475569", marginBottom: 6 }}>Top signals</div>
@@ -256,7 +400,7 @@ export default function PmAlertPanel({
                 {meta.tops.map((t, i) => (
                   <span key={`${t?.name || "metric"}-${i}`} style={{
                     padding: "6px 10px",
-                    border: box, borderRadius: 999,
+                    border: "1px solid #e2e8f0", borderRadius: 999,
                     background: "#f8fafc",
                     fontSize: 12, color: "#111827"
                   }}>
@@ -264,6 +408,9 @@ export default function PmAlertPanel({
                   </span>
                 ))}
               </div>
+
+              {/* NEW: Pad balance chip + link */}
+              {renderPadBalanceChip()}
             </div>
           )}
 
@@ -280,6 +427,45 @@ export default function PmAlertPanel({
           )}
 
           {err && <Box><div style={{ color: "#b91c1c" }}>{err}</div></Box>}
+
+          {/* Executed actions block */}
+          {execData && (
+            <div
+              style={{
+                marginTop: 10,
+                background: execData.ok ? "#ecfdf5" : "#fef2f2",
+                border: `1px solid ${execData.ok ? "#bbf7d0" : "#fecaca"}`,
+                padding: 12,
+                borderRadius: 6
+              }}
+            >
+              <div style={{ fontWeight: 700, color: execData.ok ? "#065f46" : "#7f1d1d", marginBottom: 6 }}>
+                Executed Actions
+              </div>
+
+              {Array.isArray(execData.executed_actions) && execData.executed_actions.length > 0 ? (
+                <ul style={{ margin: 0, paddingLeft: 18 }}>
+                  {execData.executed_actions.map((a, i) => (
+                    <li key={i}>
+                      <b>{a.function}</b> — {a.ok ? "OK" : "Failed"}
+                      {typeof a.status === "number" ? ` (status ${a.status})` : ""}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <pre style={{ margin: 0, marginTop: 6, fontSize: 12, overflowX: "auto" }}>
+                  {typeof execData.raw === "string" ? execData.raw : JSON.stringify(execData.raw, null, 2)}
+                </pre>
+              )}
+
+              {execData.ticketId && (
+                <div style={{ marginTop: 6, fontSize: 12, color: "#064e3b" }}>
+                  Ticket: <b>{execData.ticketId}</b>
+                </div>
+              )}
+            </div>
+          )}
+
         </div>
 
         {/* Footer */}

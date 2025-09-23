@@ -221,7 +221,7 @@ function PadBalanceDrawer({ open, onClose, model }) {
     <div style={{
       position:"fixed", top:0, right:0, width: 420, height:"100vh",
       background:"white", borderLeft:"1px solid #e5e7eb", boxShadow:"-8px 0 16px rgba(0,0,0,0.05)",
-      padding:16, zIndex:1000
+      padding:16, zIndex:3000
     }}>
       <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:10 }}>
         <h3 style={{ margin:0 }}>{String(model?.padId || "").toUpperCase()} · Energy Reconciliation</h3>
@@ -601,23 +601,56 @@ function App() {
     return () => clearInterval(id);
   }, [timeRange, showCurated]);
 
-  // NEW: poll Pad Balance (every 45s)
+  /**
+   * Poll Pad Balance every 45s.
+   * - Utilise des chemins relatifs "/api/..." (OK en dev avec Vite proxy, OK en prod avec SWA).
+   * - Respecte la casse du nom de la Function: "GetPadBalance" (G et P en maj).
+   * - window=15m => fenêtre de 15 minutes.
+   */
   useEffect(() => {
-    let stop = false;
-    const fetchPad = async () => {
+    let cancelled = false;
+
+    async function fetchPadBalance() {
       try {
-        const q = new URLSearchParams({ padId: `pad-${padId}`, window: "15m" });
-        const res = await fetch(`${PAD_BALANCE_API_URL}?${q.toString()}`);
-        if (res.ok) {
-          const body = await res.json();
-          if (!stop) setPadBalance(body);
+        // Construis la query string. padId doit ressembler à "pad-3".
+        const qs = new URLSearchParams({
+          padId: `pad-${padId}`,
+          window: "15m"
+        });
+
+        // IMPORTANT: chemin relatif pour éviter CORS en dev
+        const res = await fetch(`/api/GetPadBalance?${qs.toString()}`);
+
+        if (!res.ok) {
+          // Cas erreur HTTP: on trace dans la console, on ne casse pas l'UI
+          const t = await res.text().catch(() => "");
+          console.warn("[PadBalance] HTTP", res.status, t);
+          return;
         }
-      } catch {}
+
+        const body = await res.json();
+        if (!cancelled) {
+          setPadBalance(body); // Exemple: { padId, window, status, delta_pct, summary:{...}, series:[...] }
+        }
+      } catch (err) {
+        // Réseau / JSON, garder silencieux si besoin
+        console.warn("[PadBalance] fetch error:", err);
+      }
+    }
+
+    // 1er appel immédiat pour peupler l'UI
+    fetchPadBalance();
+
+    // puis poll toutes les 45s
+    const id = window.setInterval(fetchPadBalance, 45000);
+
+    // cleanup à l'unmount / changement de padId
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
     };
-    fetchPad();
-    const id = setInterval(fetchPad, 45000);
-    return () => { stop = true; clearInterval(id); };
-  }, [padId]);
+  }, [padId]); // ← si tu changes de pad, on relance le poll ciblé
+
 
   // Analyze (dry-run)
   const analyze = async () => {
@@ -892,10 +925,13 @@ function App() {
             open={pmOpen}
             alerts={alerts}
             index={pmIndex}
-            onIndexChange={(i) => { setPmIndex(i); const cur = alerts[i]; if (cur?._id) markSeen(cur._id); }}
             apiBase={API_BASE}
             onClose={() => setPmOpen(false)}
-            onAfterAction={() => { refresh(); }}
+            onAfterAction={() => {}} // let the result to be displayed
+            onIndexChange={(i) => { setPmIndex(i); const cur = alerts[i]; if (cur?._id) markSeen(cur._id); }}
+            padBalance={padBalance}                // ← add this
+            onOpenPadDrawer={() => setPadDrawerOpen(true)}  // ← and this
+            // disableBackdropClose={true}          // optional: keep the panel open on backdrop click
           />
         </ErrorBoundary>
       )}

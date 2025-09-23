@@ -1,12 +1,20 @@
 // CommonJS Azure Function (HTTP, Anonymous)
-// Computes pad-level energy reconciliation by integrating power over time.
-// Returns kWh totals and kW averages; also exposes legacy *_kW fields (avg) for the UI.
+// Computes pad-level energy reconciliation by integrating power over time
+// AND returns a compact `series` for the drawer (from minute rollup if available).
+//
+// Env expected:
+//   MONGODB_URI (or MONGO_URI)
+//   DATABASE_NAME (default: leafy_smart_meters)
+//   COLLECTION_NAME (default: meter_readings)            // TS raw
+//   PAD_ROLLUP_COLLECTION (default: pad_minute_rollup)   // regular rollup (minute)
+//   K_HEAT, K_VENT (small values so Δ ~1–3% nominal)
 
 const { MongoClient } = require("mongodb");
 
 const URI  = process.env.MONGODB_URI || process.env.MONGO_URI;
 const DB   = process.env.DATABASE_NAME || "leafy_smart_meters";
 const COLL = process.env.COLLECTION_NAME || "meter_readings";
+const ROLL = process.env.PAD_ROLLUP_COLLECTION || "pad_minute_rollup";
 
 // Tunables (pick small values; adjust to land Δ ≈ 1–3% nominal)
 const C_HEAT = Number(process.env.K_HEAT || 0.08); // kW per °C surplus
@@ -43,6 +51,8 @@ module.exports = async function (context, req) {
       client = new MongoClient(URI, { maxPoolSize: 8 });
       await client.connect();
     }
+
+    // ----------- RAW integration (kWh over window) -----------
     const col = client.db(DB).collection(COLL);
 
     const rows = await col.find(
@@ -114,7 +124,30 @@ module.exports = async function (context, req) {
     const Vent_kW_avg    = Vent_kWh / T_hours;
     const Recycle_kW_avg = Recycle_kWh / T_hours;
     const Alloc_kW_avg   = Alloc_kWh / T_hours;
-    const Resid_kW_avg   = Resid_kWh / T_hours; // <-- this is what we alias to E_residual_kW
+    const Resid_kW_avg   = Resid_kWh / T_hours;
+
+    // ----------- Drawer series from minute rollup (if present) -----------
+    let series = [];
+    try {
+      const roll = client.db(DB).collection(ROLL);
+      const cur = await roll.find(
+        { padId, bucket: { $gte: t1, $lte: t2 } },
+        { projection: { bucket:1, E_in_kWh:1, E_alloc_kWh:1, E_recycle_kWh:1, E_heat_kWh:1, E_vent_kWh:1 } }
+      ).sort({ bucket: 1 }).toArray();
+
+      if (cur.length) {
+        series = cur.map(r => {
+          const Ein_kW  = (r.E_in_kWh ?? 0) * 60; // kWh/min -> kW
+          const Eall_kW = ((r.E_alloc_kWh ?? 0) + (r.E_recycle_kWh ?? 0) + (r.E_heat_kWh ?? 0) + (r.E_vent_kWh ?? 0)) * 60;
+          const d = (Ein_kW > 0) ? Math.abs((Ein_kW - Eall_kW) / Ein_kW) * 100 : 0;
+          return { ts: r.bucket, E_in_kW: Math.round(Ein_kW), E_alloc_kW: Math.round(Eall_kW), delta_pct: Math.round(d * 10) / 10 };
+        });
+        if (series.length > 10) series = series.slice(series.length - 10);
+      }
+    } catch (e) {
+      context.log("[GetPadBalance] series build failed:", e?.message || e);
+      // keep empty series
+    }
 
     const body = {
       padId,
@@ -138,7 +171,7 @@ module.exports = async function (context, req) {
         E_loss_heat_kW_avg: r3(Heat_kW_avg),
         E_loss_vents_kW_avg: r3(Vent_kW_avg),
 
-        // Back-compat (legacy *_kW fields expected by UI = averages)
+        // Back-compat (legacy *_kW fields = averages)
         E_in_kW: r3(Ein_kW_avg),
         E_lifted_kW: r3(Alloc_kW_avg),
         E_recycle_kW: r3(Recycle_kW_avg),
@@ -146,7 +179,7 @@ module.exports = async function (context, req) {
         E_loss_vents_kW: r3(Vent_kW_avg),
         E_residual_kW: r3(Resid_kW_avg)
       },
-      series: []
+      series
     };
 
     context.res = { status: 200, headers: { "Content-Type": "application/json" }, body };
