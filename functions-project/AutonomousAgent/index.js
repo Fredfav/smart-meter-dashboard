@@ -1,16 +1,18 @@
 "use strict";
 
 /**
- * AutonomousAgent (5s simulator ready, deterministic plan)
- * - Analyze: propose only (no side effects) → human narrative + Proposed plan + structured proposed_actions
- * - Approve: executes proposals (or safe defaults) → narrative + executed_actions
- * - Tickets include: assetId, issue, priority, attachments (kb_ids), evidence {stats, spikes, kb_ids, analyzer, analyzedAt}
+ * AutonomousAgent
+ * - Analyze: propose only (narrative + proposed_actions)
+ * - Approve: executes proposals (control + ticket), returns executed_actions
+ * - NEW: logs impact (USD & CO2e) via RecordExecutionImpact after a successful control
  */
 
 const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
 const apiKey = process.env.AZURE_OPENAI_KEY;
 const deploymentId = process.env.AZURE_OPENAI_DEPLOYMENT_NAME;
-const functionAppUrl = process.env.FUNCTION_APP_URL;
+
+// Prefer the full base including `/api` if you set it that way
+const functionAppUrl = (process.env.FUNCTION_APP_URL || "").replace(/\/+$/,"");
 
 // INTERNAL host key for calling sibling functions
 const INTERNAL_FUNCTION_CODE =
@@ -60,6 +62,7 @@ const tools = [
           meterId: { type: "string" },
           value: { type: "number" },
           params: { type: "object" },
+          padId:  { type: "string" } // optional (helps impact logging)
         },
         required: ["action", "meterId"],
       },
@@ -90,14 +93,6 @@ async function readJsonLoose(resp) {
   }
 }
 
-function tryParseArgs(raw) {
-  try {
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
-}
-
 function snakeToPascal(s) {
   return s
     .split("_")
@@ -113,6 +108,9 @@ const ROUTE = {
   create_maintenance_ticket: "CreateMaintenanceTicket",
   search_knowledge_base: "SearchKnowledgeBase",
   control_simulator: "ControlSimulator",
+  // impact + kpi helpers (anonymous)
+  record_execution_impact: "RecordExecutionImpact",
+  get_pad_balance: "GetPadBalance"
 };
 
 async function callToolFunction(
@@ -121,7 +119,8 @@ async function callToolFunction(
   functionName,
   args,
   passThroughCode,
-  passThroughKey
+  passThroughKey,
+  method = "POST"
 ) {
   const effectiveKey = passThroughKey || INTERNAL_FUNCTION_CODE || null;
   const headers = { "Content-Type": "application/json" };
@@ -145,10 +144,13 @@ async function callToolFunction(
   let lastErr;
   for (const route of candidates) {
     const codeForUrl = passThroughCode || (INTERNAL_FUNCTION_CODE ? INTERNAL_FUNCTION_CODE : null);
-    const url = `${baseUrl}/${route}${codeForUrl ? `?code=${encodeURIComponent(codeForUrl)}` : ""}`;
+    const url = `${baseUrl}/${route}${codeForUrl && method === "POST" ? `?code=${encodeURIComponent(codeForUrl)}` : ""}`;
     let resp;
     try {
-      resp = await fetch(url, { method: "POST", headers, body: JSON.stringify(args || {}) });
+      const init = method === "GET"
+        ? { method: "GET", headers }
+        : { method: "POST", headers, body: JSON.stringify(args || {}) };
+      resp = await fetch(url, init);
     } catch (e) {
       lastErr = e;
       continue;
@@ -157,7 +159,7 @@ async function callToolFunction(
     let data = null;
     try {
       data = await readJsonLoose(resp);
-    } catch (e) {
+    } catch {
       const txt = await resp.text().catch(() => "");
       return { ok: resp.ok, status, data: txt || null };
     }
@@ -208,11 +210,7 @@ function basicStats(values) {
   return { count: values.length, mean, p10, p90, sd, min: sorted[0], max: sorted[sorted.length - 1] };
 }
 
-/**
- * Spike rule tuned for 5s streams:
- * threshold = max(p90, 2.5 * mean)
- * (robust; doesn’t rely on huge sd; detects 3.4× mean spikes cleanly)
- */
+/** spike rule */
 function findSpikes(series, baseline) {
   if (!series.length) return [];
   const values = series.map((r) => r.v);
@@ -376,18 +374,16 @@ module.exports = async function (context, req) {
       } else if (payload) {
         evidencePack.kb_ids = ["kb_text"];
       }
-    } catch (e) {
-      // RAG is best-effort
+    } catch {
+      // best-effort
     }
 
     // ----- build deterministic proposed actions -----
     const proposed = [];
-    
     proposed.push({
-        function: "control_simulator",
-        args: { action: "reduce_load", meterId: assetId, value: 0.25 },
-      });
-      
+      function: "control_simulator",
+      args: { action: "reduce_load", meterId: assetId, value: 0.25 }
+    });
     proposed.push({
       function: "create_maintenance_ticket",
       args: {
@@ -404,9 +400,12 @@ module.exports = async function (context, req) {
       const actions = Array.isArray(executeActions) && executeActions.length ? executeActions : proposed;
       const executed = [];
       let ticketEvent = null;
+      let ctlEvent = null;
+
       for (const step of actions) {
         const fn = String(step.function || "").trim();
-        const args = step.args || {};
+        const args = { ...(step.args || {}) };
+
         // normalize before execute
         if (fn === "create_maintenance_ticket") {
           if (assetId && args.assetId !== assetId) args.assetId = assetId;
@@ -420,6 +419,7 @@ module.exports = async function (context, req) {
           if (!args.action) args.action = "reduce_load";
           if (typeof args.value !== "number") args.value = 0.25;
         }
+
         try {
           const res = await callToolFunction(
             context,
@@ -430,11 +430,76 @@ module.exports = async function (context, req) {
             passThroughKey
           );
           executed.push({ function: fn, args, ok: res.ok, status: res.status, response: res });
-          if (fn === "create_maintenance_ticket")
+          if (fn === "create_maintenance_ticket") {
             ticketEvent = { created: res.ok, request: args, response: res.data, status: res.status };
+          }
+          if (fn === "control_simulator" && res.ok) {
+            ctlEvent = { request: args, response: res.data, status: res.status };
+          }
         } catch (e) {
           executed.push({ function: fn, ok: false, error: e.message });
         }
+      }
+
+      // --- NEW: log impact when control succeeded ---
+      try {
+        if (ctlEvent) {
+          // Prefer padId from control args if provided; else leave null or a default if you have one
+          const padId = ctlEvent.request?.padId || null;
+
+          // Try to fetch avg inlet power from GetPadBalance when padId is known
+          let e_in_kW_avg = 10000; // fallback 10 MW
+          if (padId) {
+            const qs = new URLSearchParams({ padId, window: "15m" }).toString();
+            const bal = await callToolFunction(
+              context,
+              functionAppUrl,
+              "get_pad_balance",
+              null,
+              null,
+              null,
+              "GET" // <-- GET
+            ).catch(() => null);
+
+            // callToolFunction above builds POST URLs; do a direct GET here if needed:
+            if (!bal || !bal.ok) {
+              // direct fetch (anonymous)
+              const url = `${functionAppUrl}/GetPadBalance?${qs}`;
+              const r = await fetch(url);
+              if (r.ok) {
+                const bd = await r.json();
+                const e = Number(bd?.summary?.E_in_kW);
+                if (Number.isFinite(e) && e > 0) e_in_kW_avg = e;
+              }
+            } else {
+              const e = Number(bal?.data?.summary?.E_in_kW);
+              if (Number.isFinite(e) && e > 0) e_in_kW_avg = e;
+            }
+          }
+
+          // Build impact payload
+          const payload = {
+            padId: padId || "pad-3",                  // set your default or map meter → pad
+            meterId: ctlEvent.request?.meterId || assetId,
+            action: ctlEvent.request?.action || "reduce_load",
+            derate_pct: Number(ctlEvent.request?.value || 0.25),
+            duration_min: 6,                           // demo window
+            e_in_kW_avg,                               // avg inlet power for the pad
+            ticketId: ticketEvent?.response?._id || null,
+            agentRunId: null,
+            context: { assetId, delta_pct: evidencePack?.stats ? undefined : undefined }
+          };
+
+          // POST to RecordExecutionImpact (Anonymous)
+          const url = `${functionAppUrl}/RecordExecutionImpact`;
+          await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          }).catch(() => {});
+        }
+      } catch (e) {
+        log(context, "warn", "Impact logging failed (non-fatal)", { err: e.message });
       }
 
       const narrative = buildNarrative({ assetId, stats, spikes, ticket: ticketEvent });
@@ -443,14 +508,21 @@ module.exports = async function (context, req) {
         headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
         body: {
           final_plan: narrative,
-          evidence: { assetId, stats, spikes, kb_ids: evidencePack.kb_ids, ticket: ticketEvent || null, executed_actions: executed },
+          evidence: {
+            assetId,
+            stats,
+            spikes,
+            kb_ids: evidencePack.kb_ids,
+            ticket: ticketEvent || null,
+            executed_actions: executed
+          },
           history: [],
         },
       };
       return;
     }
 
-    // ---------- ANALYZE: narrative + deterministic Proposed plan (no model execution) ----------
+    // ---------- ANALYZE: narrative + deterministic Proposed plan ----------
     const narrative = buildNarrative({ assetId, stats, spikes, ticket: null });
 
     const topSpikeText = spikes[0]

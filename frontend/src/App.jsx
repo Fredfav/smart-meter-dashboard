@@ -585,6 +585,9 @@ function App() {
   const [padBalance, setPadBalance] = useState(null);
   const [padDrawerOpen, setPadDrawerOpen] = useState(false);
 
+  // Header KPI (persisted from backend)
+  const [kpi, setKpi] = useState({ usd_protected: 0, co2e_avoided_t: 0, actions: 0 });
+
   const { alerts, latest, count, hasAlert, refresh, markSeen } = usePmAlertFeed(API_BASE, 15000);
   const [pmOpen, setPmOpen] = useState(false);
   const [pmIndex, setPmIndex] = useState(0);
@@ -704,6 +707,28 @@ function App() {
     };
   }, [padId]); // ← si tu changes de pad, on relance le poll ciblé
 
+  // Poll the KPI every 60 seconds
+  useEffect(() => {
+    let stop = false;
+    async function pullKpi() {
+      try {
+        const r = await fetch("/api/GetFleetKPI"); // relative path → Vite/SWA proxy
+        if (r.ok) {
+          const b = await r.json();
+          if (!stop) {
+            setKpi({
+              usd_protected: Number(b.usd_protected || 0),
+              co2e_avoided_t: Number(b.co2e_avoided_t || 0),
+              actions: Number(b.actions || 0)
+            });
+          }
+        }
+      } catch {/* no-op */}
+    }
+    pullKpi();
+    const id = window.setInterval(pullKpi, 60000);
+    return () => { stop = true; window.clearInterval(id); };
+  }, []);
 
   // Analyze (dry-run)
   const analyze = async () => {
@@ -765,9 +790,32 @@ function App() {
       const executed = body?.evidence?.executed_actions || [];
       const ctl = executed.find(a => a.function === "control_simulator" && a.ok);
       if (ctl) {
-        const pct = typeof ctl.args?.value === "number" ? Math.round(ctl.args.value * 100) : null;
+        // % derate (0–1) + 6-min demo window
+        const derate = (typeof ctl.args?.value === "number" ? ctl.args.value : 0.25);
+        const pct = Math.round(derate * 100);
+        const durH = 0.10; // 6 minutes
+
+        // Inlet avg power from PadBalance if available; fallback to 10 MW
+        const PkW = Number(padBalance?.summary?.E_in_kW) || 10000;
+        const CO2E_PER_MWH = 0.15;
+        const savedMWh = (PkW * derate) * durH / 1000; // kW*h → MWh
+        const estimatedCO2 = +(savedMWh * CO2E_PER_MWH).toFixed(2);
+
+        // Simple dollar model (same you’ll use on backend KPI)
+        const LOSS_PER_HOUR_USD = 55000; // tweak if needed
+        const estimatedUsd = Math.round(LOSS_PER_HOUR_USD * durH);
+
+        // bump strip immediately; KPI poll will reconcile to DB truth next minute
+        setKpi(k => ({
+          ...k,
+          usd_protected: (k.usd_protected || 0) + estimatedUsd,
+          co2e_avoided_t: +( (k.co2e_avoided_t || 0) + estimatedCO2 ).toFixed(2),
+          actions: (k.actions || 0) + 1
+        }));
+
+        // keep your lastAction text
         setLastAction({
-          text: pct ? `Derate ${pct}% on ${ctl.args?.meterId || "asset"}` : `Control on ${ctl.args?.meterId || "asset"}`,
+          text: `Derate ${pct}% on ${ctl.args?.meterId || "asset"} · saved ≈ $${estimatedUsd.toLocaleString()}`,
           when: new Date().toLocaleTimeString()
         });
       }
@@ -932,12 +980,34 @@ function App() {
   const fmtUTC = (ts) => ts ? new Date(ts).toISOString().replace("T", " ").replace("Z", " UTC") : "—";
 
   // Build small fleet summary for the story beat
-  const fleetSummary = (() => {
-    const crit = (alerts || []).filter(a => String(a.level || "").toLowerCase() === "critical").length;
-    const watch = (alerts || []).filter(a => String(a.level || "").toLowerCase() !== "critical").length;
-    const todayProtected = 0; // wire to a backend KPI if you want; left 0 for now
-    return `${crit} critical | ${watch} watch | $${todayProtected} protected`;
-  })();
+
+  const fmtMoney = (n) => {
+    const x = Number(n||0);
+    if (x >= 1_000_000) return `$${(x/1_000_000).toFixed(1)}M`;
+    if (x >= 1_000) return `$${(x/1_000).toFixed(1)}k`;
+    return `$${x.toLocaleString()}`;
+  };
+
+// helpers (keep your existing fmtMoney; add this small pluralizer if you like)
+const fmtPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+// --- Story strip summary (uses KPI from GetFleetKPI) ---
+const fleetSummary = (() => {
+  const crit  = (alerts || []).filter(a => String(a.level || "").toLowerCase() === "critical").length;
+  const watch = (alerts || []).filter(a => String(a.level || "").toLowerCase() !== "critical").length;
+
+  const usd  = fmtMoney(Number(kpi?.usd_protected || 0));
+  const co2e = Number(kpi?.co2e_avoided_t || 0).toFixed(2);
+  const acts = Number(kpi?.actions || 0);
+
+  return [
+    fmtPlural(crit, "critical", "critical"),
+    fmtPlural(watch, "watch", "watch"),
+    `${usd} protected`,
+    `${co2e} t CO₂e`,
+    fmtPlural(acts, "action", "actions")
+  ].join(" | ");
+})();
 
   return (
     <div style={styles.container}>
