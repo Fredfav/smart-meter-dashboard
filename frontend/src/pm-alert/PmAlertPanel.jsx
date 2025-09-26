@@ -132,7 +132,8 @@ export default function PmAlertPanel({
   onClose,
   onAfterAction,
   onIndexChange,
-  padBalance,                 // { padId, delta_pct, status, last_reconciled_at, ... }
+  padHint,
+  padBalance,      // { padId, delta_pct, status, last_reconciled_at, ... }
   onOpenPadDrawer,            // function to open the Pad Balance drawer
   disableBackdropClose=false  // optional: keep drawer open on backdrop click
 }) {
@@ -318,20 +319,21 @@ onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
   const hasNext = safeIndex + 1 < alerts.length;
 
   const renderPadBalanceChip = () => {
-    if (!padBalance) return null;
-    const delta = Number(padBalance.delta_pct ?? 0).toFixed(1);
-    const status = String(padBalance.status || "OK");
-    const icon = status === "OK" ? "✅" : status === "WATCH" ? "⚠️" : "🟥";
-    const pad = String(padBalance.padId || "").replace(/^pad[-\s]?/i, "").toUpperCase();
+    const padId = (padBalance?.padId || padHint || "").replace(/^pad[-\s]?/i, "").toUpperCase();
+    const have = !!padBalance && typeof padBalance.delta_pct === "number";
+    const delta = have ? `${padBalance.delta_pct.toFixed(1)}%` : "…";
+    const status = have ? (padBalance.status || "OK") : "loading…";
+    const icon = have ? (status === "OK" ? "🟢" : status === "WATCH" ? "🟠" : "🔴") : "⏳";
+
     return (
       <div style={{ display:"flex", alignItems:"center", gap:8, marginTop:6 }}>
         <span>Pad balance:</span>
         <button
-          title="Δ = |Inlet energy – Allocations| / Inlet energy"
+          title="Δ = |Inlet − Allocated| / Inlet"
           onClick={() => onOpenPadDrawer && onOpenPadDrawer()}
-          style={{ padding:"4px 10px", borderRadius:8, border:"1px solid #cbd5e1", background:"#f1f5f9", cursor:"pointer", fontSize:12, fontWeight:600 }}
+          style={{ padding:"4px 10px", borderRadius:8, border:"1px solid #cbd5e1", background:"#f1f5f9", cursor:"pointer" }}
         >
-          {`Pad-${pad} ${status} (Δ ${delta}%)`} {icon}
+          {icon} {`Pad-${padId || "?"} ${status} (Δ ${delta})`}
         </button>
         <a
           href="#"
@@ -343,6 +345,7 @@ onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
       </div>
     );
   };
+
 
   return (
     <div>

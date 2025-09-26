@@ -158,6 +158,15 @@ const chip = (text) => ({
   textDecoration: "none",
 });
 
+// --- meter → pad hint map (frontend-only; replace with backend later if you want)
+const METER_TO_PAD = {
+  "meter-pump-alpha":  "pad-3",
+  "meter-comp-beta":   "pad-3",
+  "meter-pipe-epsilon":"pad-2",
+  "meter-well-gamma":  "pad-1",
+  "meter-valve-delta": "pad-2",
+};
+
 // ===== New: Story Beat strip (always-on context) =====
 function StoryBeatStrip({ fleetSummary, lastAction }) {
   const box = {
@@ -294,6 +303,20 @@ function PadBalanceDrawer({ open, onClose, model }) {
       <p><a href="#" onClick={(e)=>{e.preventDefault(); window.open("https://app.fabric.microsoft.com/","_blank");}}>Open Fabric / Power BI report →</a></p>
       {/* You can add a tiny stacked bar or timeline here later */}
     </div>
+  );
+}
+
+function PadChip({ bal, onClick }) {
+  const st = bal?.status || "OK";
+  const d  = typeof bal?.delta_pct === "number" ? `${bal.delta_pct.toFixed(1)}%` : "…";
+  const icon = st === "OK" ? "🟢" : st === "WATCH" ? "🟠" : "🔴";
+  return (
+    <button onClick={onClick}
+      title={`Δ = |Inlet − Allocated| / Inlet · ${st}`}
+      style={{ padding:"6px 10px", borderRadius:999, border:"1px solid #cbd5e1",
+               background:"#fff", cursor:"pointer", fontSize:13, marginRight:8 }}>
+      {icon} {String(bal?.padId || "").toUpperCase()} {st} (Δ {d})
+    </button>
   );
 }
 
@@ -581,9 +604,10 @@ function App() {
 
   // NEW: Story Beat + Pad balance state
   const [lastAction, setLastAction] = useState(null);
-  const [padId, setPadId] = useState("3"); // default pad; change if your API returns a pad list
+  const [padId, setPadId] = useState(null); // legacy id (numeric-ish); keep for backward compat but start null
   const [padBalance, setPadBalance] = useState(null);
   const [padDrawerOpen, setPadDrawerOpen] = useState(false);
+  const [padKey, setPadKey] = useState(null);
 
   // Header KPI (persisted from backend)
   const [kpi, setKpi] = useState({ usd_protected: 0, co2e_avoided_t: 0, actions: 0 });
@@ -602,6 +626,101 @@ function App() {
     setPmIndex(startIdx);
     setPmOpen(true);
   };
+
+  // All pads + per-pad balances
+const [pads, setPads] = useState([]);           // e.g., ["pad-1","pad-3","pad-5"]
+const [padBalancesMap, setPadBalancesMap] = useState({}); // { "pad-3": {...}, ... }
+
+useEffect(() => {
+  // priority: user’s selected meter → latest alert’s meter → keep current
+  const chosenMeter =
+    (selectedMeterId && selectedMeterId.trim()) ||
+    (latest && (latest.assetId || latest.meterId)) ||
+    "";
+
+  const mappedPad = chosenMeter && METER_TO_PAD[chosenMeter];
+  if (mappedPad && mappedPad !== padKey) {
+    setPadKey(mappedPad);
+  }
+}, [selectedMeterId, latest, padKey]);
+
+// fetch pads list (every 2 min) so chips populate
+useEffect(() => {
+  let stop = false;
+  async function pull() {
+    try {
+      const r = await fetch("/api/GetPads?hours=12");
+      if (r.ok) {
+        const arr = await r.json();
+        if (!stop) setPads(Array.isArray(arr) ? arr : []);
+      }
+    } catch {}
+  }
+  pull();
+  const id = window.setInterval(pull, 120000);
+  return () => { stop = true; window.clearInterval(id); };
+}, []);
+
+useEffect(() => {
+  let cancelled = false;
+  async function pullPad() {
+    try {
+      if (!padKey) return;
+      const qs = new URLSearchParams({ padId: padKey, window: "15m" }).toString();
+      const res = await fetch(`/api/GetPadBalance?${qs}`); // relative path → proxy handles CORS
+      if (!res.ok) { if (!cancelled) setPadBalance(null); return; }
+      const body = await res.json();
+      if (!cancelled) setPadBalance({ padId: padKey, ...body });
+    } catch { if (!cancelled) setPadBalance(null); }
+  }
+  pullPad();
+  const id = window.setInterval(pullPad, 45000);
+  return () => { cancelled = true; window.clearInterval(id); };
+}, [padKey]);
+
+useEffect(() => {
+  if (!padKey && Array.isArray(pads) && pads.length) setPadKey(pads[0]); // first pad
+}, [pads, padKey]);
+
+// keep old padId in sync with padKey so any legacy code fetches the right pad
+useEffect(() => {
+  if (!padKey) return;
+  const numeric = padKey.replace(/^pad[-_]?/i, "");
+  if (numeric && numeric !== String(padId || "")) setPadId(numeric);
+}, [padKey]);
+
+useEffect(() => {
+  if (!padKey) setPadKey("pad-3");
+}, [padKey]);
+
+// poll pad balances for all pads (every 60s)
+useEffect(() => {
+  let stop = false;
+  async function pullAll() {
+    try {
+      const entries = await Promise.all(
+        pads.map(async padId => {
+          const qs = new URLSearchParams({ padId, window: "15m" }).toString();
+          if (!padId) return;
+          const r = await fetch(`/api/GetPadBalance?${qs}`);
+          if (!r.ok) return [padId, null];
+          const b = await r.json();
+          return [padId, { padId, ...b }];
+        })
+      );
+      if (!stop) {
+        const map = {};
+        for (const [padId, bal] of entries) map[padId] = bal;
+        setPadBalancesMap(map);
+      }
+    } catch {}
+  }
+  if (pads.length) {
+    pullAll();
+    const id = window.setInterval(pullAll, 60000);
+    return () => { stop = true; window.clearInterval(id); };
+  }
+}, [pads]);
 
   // auto-close if alerts become empty while the drawer is open
   useEffect(() => {
@@ -665,6 +784,9 @@ function App() {
    */
   useEffect(() => {
     let cancelled = false;
+    // if the new padKey driver is active, or there is no legacy padId yet, do nothing
+    if (padKey) return;
+    if (!padId) return;
 
     async function fetchPadBalance() {
       try {
@@ -705,7 +827,7 @@ function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [padId]); // ← si tu changes de pad, on relance le poll ciblé
+  }, [padId, padKey]); // ← si tu changes de pad, on relance le poll ciblé
 
   // Poll the KPI every 60 seconds
   useEffect(() => {
@@ -1026,20 +1148,45 @@ const fleetSummary = (() => {
         {/* NEW: Story Beat strip */}
         <StoryBeatStrip fleetSummary={fleetSummary} lastAction={lastAction} />
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          {/* NEW: Pad Balance mini */}
-          <PadBalanceMini
-            padId={String(padId)}
-            deltaPct={padBalance?.delta_pct}
-            status={padBalance?.status || "OK"}
-            onOpen={() => setPadDrawerOpen(true)}
-          />
+        <div style={{ display:"flex", alignItems:"center", gap: 8, flexWrap:"wrap" }}>
+          {pads.map(padId => (
+            <PadChip
+              key={id}
+              bal={padBalancesMap[id] || { padId:id, status: "loading…" }}
+              onClick={() => { setPadKey(id); setPadDrawerOpen(true); }}
+            />
+          ))}
           <AlertBellInline hasAlert={hasAlert} count={count} onClick={openDrawer} />
         </div>
       </header>
 
       {/* Pad Balance drawer */}
-      <PadBalanceDrawer open={padDrawerOpen} onClose={() => setPadDrawerOpen(false)} model={padBalance} />
+      {padDrawerOpen && (
+          <>
+            <div
+              onClick={() => setPadDrawerOpen(false)}
+              style={{ position:"fixed", inset:0, zIndex:2990, background:"rgba(15,23,42,0.45)" }}
+            />
+            <div style={{
+              position:"fixed", top:0, right:0, width:420, height:"100vh",
+              background:"#fff", borderLeft:"1px solid #e5e7eb",
+              boxShadow:"-12px 0 32px rgba(0,0,0,0.12)", padding:16, zIndex:3000, overflow:"auto"
+            }}>
+              <h3 style={{ margin:0 }}>{String(padKey || padBalance?.padId || "PAD").toUpperCase()} · Energy Reconciliation</h3>
+              {/* summary + stacked bar + table using padBalance (guard for null) */}
+              {!padBalance ? (
+                <p style={{ color:"#64748b" }}>Loading reconciliation…</p>
+              ) : (
+                <>
+                  <p style={{ color:"#334155" }}>
+                    Window: {padBalance.window || "15m"} · Δ = <b>{Number(padBalance.delta_pct||0).toFixed(1)}%</b> · Status: <b>{padBalance.status}</b>
+                  </p>
+                  {/* ...your existing drawer content (summary/series) here... */}
+                </>
+              )}
+            </div>
+          </>
+        )}
 
       {/* Alert Panel (unchanged) */}
       {pmOpen && alerts && alerts.length > 0 && (
@@ -1050,11 +1197,11 @@ const fleetSummary = (() => {
             index={pmIndex}
             apiBase={API_BASE}
             onClose={() => setPmOpen(false)}
-            onAfterAction={() => {}} // let the result to be displayed
+            onAfterAction={() => {}}
             onIndexChange={(i) => { setPmIndex(i); const cur = alerts[i]; if (cur?._id) markSeen(cur._id); }}
-            padBalance={padBalance}                // ← add this
-            onOpenPadDrawer={() => setPadDrawerOpen(true)}  // ← and this
-            // disableBackdropClose={true}          // optional: keep the panel open on backdrop click
+            padHint={padKey}            // ← NEW: hint the current pad id (e.g., "pad-2")
+            padBalance={padBalance}
+            onOpenPadDrawer={() => setPadDrawerOpen(true)}
           />
         </ErrorBoundary>
       )}

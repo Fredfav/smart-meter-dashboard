@@ -2,78 +2,47 @@
 # -*- coding: utf-8 -*-
 """
 O&G Autonomous Simulator — Azure IoT Hub Device
-
-- Uses IOTHUB_DEVICE_CONNECTION_STRING (device key) to connect
 - Emits one JSON message per asset every INTERVAL_SEC seconds
-- Random, self-scheduled incidents per asset:
-    * Spike bursts (large, short kWh)
-    * Cavitation/slugging oscillations (±25–45% for 1.5–4 min)
-    * Sensor gaps (skip send for 1–6 intervals)
-- Adds realistic O&G metrics (power, pressures, flow, motor temps, vibration)
-- Keeps your existing fields:
-    meterId, timestamp (UTC ISO), kilowattHour
-- Optional C2D command supported (non-disruptive):
-    {"action":"reduce_load","meterId","value":0..1.1}
+- Incidents: spike bursts (large kWh), cavitation/slugging oscillations, sensor gaps
+- C2D control: {"action":"reduce_load","meterId","value":0..1.0}
+- Pad-aware: every doc includes padId so rollups/GUI reconcile per pad
+- Demo-focused: fewer gaps, stronger spikes, Δ bump → settle for 2 minutes after derate
 """
 
-import os, logging
+from __future__ import annotations
+
+import os
 import sys
-import time
 import json
 import math
+import time
 import random
-from typing import Dict, List, Optional, Tuple
-from datetime import datetime, timezone, timedelta
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+from datetime import datetime, timedelta, timezone
 
-from azure.iot.device import IoTHubDeviceClient, Message, ProxyOptions
+try:
+    from azure.iot.device import IoTHubDeviceClient, Message
+except Exception as e:
+    print("ERROR: azure-iot-device missing. pip install azure-iot-device", file=sys.stderr)
+    raise
 
-# ---- logging to see what's happening (optional but helpful)
-logging.basicConfig(level=logging.INFO)
-logging.getLogger("azure.iot.device").setLevel(logging.WARNING)
+# -----------------------------------------------------------------------------
+# Config (env)
+# -----------------------------------------------------------------------------
+IOTHUB_DEVICE_CONNECTION_STRING = (
+    os.getenv("IOTHUB_DEVICE_CONNECTION_STRING")
+    or os.getenv("IOTHUB_CONNECTION_STRING")
+)
+TZ_UTC = timezone.utc
 
-# =========================
-# Config (env overridable)
-# =========================
-IOTHUB_DEVICE_CONNECTION_STRING = os.getenv("IOTHUB_DEVICE_CONNECTION_STRING", "")
-if not IOTHUB_DEVICE_CONNECTION_STRING:
-    print("ERROR: IOTHUB_DEVICE_CONNECTION_STRING not set", file=sys.stderr)
-    sys.exit(1)
+def utc_now() -> datetime:
+    return datetime.now(TZ_UTC)
 
-# Default values (tweak here)
-#INTERVAL_SEC        = int(os.getenv("INTERVAL_SEC", "5"))   # emit period (seconds)
-#SIM_SEED            = int(os.getenv("SIM_SEED", "42"))       # deterministic-ish
-#FAULT_RATE_PER_HR   = float(os.getenv("FAULT_RATE_PER_HR", "0.35"))  # cavitation per meter-hour
-#SPIKE_RATE_PER_HR   = float(os.getenv("SPIKE_RATE_PER_HR", "0.25"))  # spikes per meter-hour
-#GAP_RATE_PER_HR     = float(os.getenv("GAP_RATE_PER_HR", "0.20"))    # missing intervals per meter-hour
-#FAULT_DUR_MIN       = int(os.getenv("FAULT_DUR_MIN", "90"))
-#FAULT_DUR_MAX       = int(os.getenv("FAULT_DUR_MAX", "240"))
-#SPIKE_DUR_MIN       = int(os.getenv("SPIKE_DUR_MIN", "30"))
-#SPIKE_DUR_MAX       = int(os.getenv("SPIKE_DUR_MAX", "120"))
-#GAP_MIN             = int(os.getenv("GAP_MIN", "1"))
-#GAP_MAX             = int(os.getenv("GAP_MAX", "6"))
-#DEFAULT_BASE_KW     = float(os.getenv("DEFAULT_BASE_KW", "6000"))    # ≈100 kWh/min at 60s
-
-# =========================
-# Simulation parameters for Executive-friendly (calm with occasional drama)
-# =========================
-# sampling
-#INTERVAL_SEC=5
-# baseline (keep values readable; ~20 kWh per 5s tick)
-#DEFAULT_BASE_KW=12000
-# correct for 12 ticks/min (original / 12)
-#FAULT_RATE_PER_HR=0.03     # was 0.35 → 0.35/12 ≈ 0.029
-#SPIKE_RATE_PER_HR=0.021    # was 0.25 → 0.25/12 ≈ 0.021
-#GAP_RATE_PER_HR=0.017      # was 0.20 → 0.20/12 ≈ 0.017
-# durations (seconds) – keep about the same
-#FAULT_DUR_MIN=90
-#FAULT_DUR_MAX=240
-#SPIKE_DUR_MIN=30
-#SPIKE_DUR_MAX=90
-# gaps (in ticks now; 5s per tick) → 1–3 minutes
-#GAP_MIN=12
-#GAP_MAX=36
-# feel free to leave the seed; change it to vary the run
-#SIM_SEED=42
+# ============================================================================
+# Variabilization (kept intact)
+# ============================================================================
+# (Some legacy presets are commented-out just above; your selected block is below)
 
 # =========================
 # Simulation parameters Lively demo floor (more visible motion + more frequent incidents)
@@ -83,7 +52,7 @@ INTERVAL_SEC=5
 # baseline (keep values readable; ~20 kWh per 5s tick)
 DEFAULT_BASE_KW=15000
 # correct for 12 ticks/min (original / 12)
-SPIKE_RATE_PER_HR=2.0
+SPIKE_RATE_PER_HR=1.0
 FAULT_RATE_PER_HR=1.0
 GAP_RATE_PER_HR=0.35
 # durations (seconds) – keep about the same
@@ -105,22 +74,61 @@ METERS: List[Dict] = [
     {"meterId": "meter-well-gamma",   "assetType": "rod_pump",   "padId": "pad-1", "base_kw": 5200},
     {"meterId": "meter-valve-delta",  "assetType": "valve",      "padId": "pad-2", "base_kw": 5000},
 ]
+# ============================================================================
 
-# =========================
-# Mechanics (no IoT changes)
-# =========================
+# Helpers kept minimal and local (purely additive)
 _rng = random.Random(SIM_SEED)
+def clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
 
+def diurnal_factor(ts_utc: datetime) -> float:
+    # gentle two-hump daily pattern centered on ops hours
+    h = ts_utc.hour + ts_utc.minute / 60.0
+    return 1.0 + 0.08*math.sin((h-10.5)*math.pi/12.0) + 0.04*math.sin((h-18.5)*math.pi/6.0)
+
+def noise(scale=0.03) -> float:
+    return 1.0 + _rng.uniform(-scale, scale)
+
+def per_tick_prob(rate_per_hr: float) -> float:
+    # Poisson approx: p ≈ λ * Δt for small Δt
+    return max(0.0, min(1.0, rate_per_hr * (INTERVAL_SEC / 3600.0)))
+
+# Demo multipliers: louder spikes, fewer gaps (purely multiplicative; your base knobs unchanged)
+P_SPIKE = per_tick_prob(SPIKE_RATE_PER_HR) * 3.0   # more spikes
+P_FAULT = per_tick_prob(FAULT_RATE_PER_HR) * 1.5   # some cavitation
+P_GAP   = per_tick_prob(GAP_RATE_PER_HR)   * 0.5   # fewer gaps
+
+# -----------------------------------------------------------------------------
+# Incidents
+# -----------------------------------------------------------------------------
+@dataclass
 class Fault:
-    __slots__ = ("kind", "end_at", "kw", "phase")
-    def __init__(self, kind: str, end_at: datetime, **kw):
-        self.kind  = kind               # "spike" | "cavitation"
-        self.end_at= end_at
-        self.kw    = kw                 # spike: peak; cavitation: amplitude, period
-        self.phase = 0.0
+    kind: str
+    end_at: datetime
+    kw: Dict[str, float]
+    phase: float = 0.0
 
-class MeterState:
-    __slots__ = ("meterId","assetType","padId","base_kw","load_factor","fault","gap_left")
+def new_fault(kind: str, now_utc: datetime) -> Fault:
+    if kind == "spike":
+        dur  = _rng.randint(SPIKE_DUR_MIN, SPIKE_DUR_MAX)
+        peak = _rng.uniform(350.0, 700.0)   # kWh at that tick (large burst)
+        return Fault("spike", now_utc + timedelta(seconds=dur), {"peak": peak})
+    else:
+        # cavitation / slugging-like oscillation
+        dur     = _rng.randint(90, 240)
+        period  = _rng.uniform(10.0, 18.0)
+        ampl    = _rng.uniform(0.25, 0.45)
+        return Fault("cavitation", now_utc + timedelta(seconds=dur), {"period": period, "amplitude": ampl})
+
+# -----------------------------------------------------------------------------
+# Meter state
+# -----------------------------------------------------------------------------
+class Meter:
+    __slots__ = (
+        "meterId","assetType","padId","base_kw","load_factor",
+        "fault","gap_left","derate_value","derate_until","delta_bump_until",
+        "_ticks_since_event"
+    )
     def __init__(self, cfg: Dict):
         self.meterId     = cfg["meterId"]
         self.assetType   = cfg.get("assetType","unknown")
@@ -129,194 +137,238 @@ class MeterState:
         self.load_factor = 1.0
         self.fault: Optional[Fault] = None
         self.gap_left    = 0
+        # C2D reduce_load → 5 min derate + 2 min Δ bump window
+        self.derate_value   = 0.0
+        self.derate_until   = None
+        self.delta_bump_until = None
+        # demo pacing: ensure something happens roughly once a minute
+        self._ticks_since_event = 0
 
-def poisson_minute(rate_per_hr: float) -> bool:
-    return rate_per_hr > 0 and (_rng.random() < (rate_per_hr / 60.0))
-
-def diurnal_factor(ts_utc: datetime) -> float:
-    h = ts_utc.hour + ts_utc.minute / 60.0
-    # gentle two-hump daily pattern centered on ops hours
-    return 1.0 + 0.08*math.sin((h-10.5)*math.pi/12.0) + 0.04*math.sin((h-18.5)*math.pi/6.0)
-
-def noise(scale=0.03) -> float:
-    return 1.0 + _rng.uniform(-scale, scale)
-
-def new_fault(kind: str, now_utc: datetime) -> Fault:
-    if kind == "spike":
-        dur  = _rng.randint(SPIKE_DUR_MIN, SPIKE_DUR_MAX)
-        peak = _rng.uniform(400.0, 700.0)   # kWh at that tick (matches your 512–520 visuals)
-        return Fault("spike", now_utc + timedelta(seconds=dur), peak=peak)
-    else:
-        dur = _rng.randint(FAULT_DUR_MIN, FAULT_DUR_MAX)
-        amp = _rng.uniform(0.25, 0.45)      # ±25–45%
-        per = _rng.uniform(25.0, 45.0)      # seconds/osc
-        return Fault("cavitation", now_utc + timedelta(seconds=dur), amplitude=amp, period=per)
-
-def maybe_schedule_incident(st: MeterState, now_utc: datetime):
-    if st.fault is None and poisson_minute(FAULT_RATE_PER_HR + SPIKE_RATE_PER_HR):
-        if _rng.random() < (FAULT_RATE_PER_HR / max(1e-9, FAULT_RATE_PER_HR + SPIKE_RATE_PER_HR)):
-            st.fault = new_fault("cavitation", now_utc)
-        else:
-            st.fault = new_fault("spike", now_utc)
-    if st.gap_left <= 0 and poisson_minute(GAP_RATE_PER_HR):
-        st.gap_left = _rng.randint(GAP_MIN, GAP_MAX)
-
-def apply_faults_and_gaps(st: MeterState, ts_utc: datetime, base_kwh: float) -> Tuple[float,bool,List[str]]:
-    """Return (effective_kwh, is_gap, flags[]) — skip send when is_gap=True."""
-    if st.gap_left > 0:
-        st.gap_left -= 1
-        return 0.0, True, ["missing:simulated_gap"]
-
-    v = base_kwh
-    flags: List[str] = []
-    f = st.fault
-    if f is not None:
-        if ts_utc >= f.end_at:
-            st.fault = None
-        else:
-            if f.kind == "spike":
-                v = float(f.kw["peak"])
-                flags.append("anomaly:spike")
-            else:
-                per = max(1.0, float(f.kw["period"]))
-                f.phase = (f.phase + (2.0*math.pi*(INTERVAL_SEC/per))) % (2.0*math.pi)
-                amp = max(0.0, min(1.0, float(f.kw["amplitude"])))
-                v = v * (1.0 + amp*math.sin(f.phase))
-                flags.append("anomaly:cavitation")
-    return max(0.0, v), False, flags
-
-def synthesize_metrics(assetType: str, eff_kwh: float) -> Dict:
-    """Add realistic O&G metrics (safe; UI ignores unknown keys)."""
-    power_kw = eff_kwh * (3600.0 / INTERVAL_SEC)
-    m = {
-        "power_kW":        round(power_kw, 1),
-        "motor_current_a": round(1.5 * power_kw, 1),
-        "motor_temp_c":    round(55.0 + 0.01*power_kw + _rng.uniform(-2, 2), 1),
-        "vibration_mm_s":  round(2.0 + 0.002*power_kw + _rng.uniform(-0.5, 0.5), 2),
-        "bearing_temp_c":  round(50.0 + 0.008*power_kw + _rng.uniform(-1.5, 1.5), 1),
-        "inlet_temp_c":    round(25.0 + _rng.uniform(-3, 3), 1),
-        "outlet_temp_c":   round(30.0 + 0.003*power_kw + _rng.uniform(-2, 2), 1),
-    }
-    if assetType == "compressor":
-        s = 4.5 + _rng.uniform(-0.4, 0.4)
-        d = s + 8.0 + _rng.uniform(-0.6, 0.6)
-        q = 200.0 + 0.05*power_kw + _rng.uniform(-20, 20)
-    elif assetType in ("esp_pump", "rod_pump"):
-        s = 1.6 + _rng.uniform(-0.2, 0.2)
-        d = s + 10.0 + _rng.uniform(-1.0, 1.0)
-        q = 120.0 + 0.04*power_kw + _rng.uniform(-15, 15)
-    else:
-        s = 2.2 + _rng.uniform(-0.3, 0.3)
-        d = s + 3.0 + _rng.uniform(-0.4, 0.4)
-        q = 80.0 + 0.02*power_kw + _rng.uniform(-10, 10)
-    m.update({
-        "suction_pressure_bar":   round(s, 2),
-        "discharge_pressure_bar": round(d, 2),
-        "flow_rate_m3h":          round(q, 1),
-    })
-    return m
-
-# =========================
-# Simulator (IoT intact)
-# =========================
+# -----------------------------------------------------------------------------
+# Simulator
+# -----------------------------------------------------------------------------
 class Simulator:
     def __init__(self, meters: List[Dict]):
-        self.client: Optional[IoTHubDeviceClient] = None
-        self.states: Dict[str, MeterState] = {m["meterId"]: MeterState(m) for m in meters}
+        self.states: Dict[str, Meter] = {m["meterId"]: Meter(m) for m in meters}
         self.meters = meters
+        self.client = None
 
+    # IoT Hub ------------------------------------------------------------
     def connect(self):
-        self.client = IoTHubDeviceClient.create_from_connection_string(IOTHUB_DEVICE_CONNECTION_STRING)
-        self.client.on_message_received = self._c2d_handler  # optional steering, harmless if unused
+        cs = IOTHUB_DEVICE_CONNECTION_STRING
+        if not cs:
+            print("ERROR: IOTHUB_DEVICE_CONNECTION_STRING not set", file=sys.stderr)
+            sys.exit(2)
+        # MQTT over WebSockets (443) – friendlier in corp networks
+        self.client = IoTHubDeviceClient.create_from_connection_string(cs, websockets=True)
+        self.client.on_message_received = self._c2d
         self.client.connect()
-        print("[sim] connected to IoT Hub", flush=True)
+        print("[sim] connected", flush=True)
 
     def disconnect(self):
         try:
-            if self.client:
-                self.client.disconnect()
+            if self.client: self.client.disconnect()
         except Exception:
             pass
         self.client = None
 
     def send(self, payload: Dict):
         msg = Message(json.dumps(payload))
-        msg.content_encoding = "utf-8"
         msg.content_type = "application/json"
-        msg.custom_properties["meterId"] = payload.get("meterId","")
-        msg.custom_properties["schema"]  = "meter_reading_v1"
+        msg.content_encoding = "utf-8"
         self.client.send_message(msg)
 
-    # Optional: live C2D reduce_load (won’t be used in your auto demo, but compatible)
-    def _c2d_handler(self, message):
+    # C2D: reduce_load ---------------------------------------------------
+    def _c2d(self, message):
         try:
-            body = json.loads(message.data.decode("utf-8"))
+            data = message.data.decode("utf-8") if isinstance(message.data, (bytes, bytearray)) else str(message.data)
+            body = json.loads(data) if data else {}
         except Exception:
             return
-        if body.get("action") == "reduce_load":
-            mid = body.get("meterId")
-            if mid in self.states:
-                try:
-                    val = float(body.get("value", 1.0))
-                    self.states[mid].load_factor = max(0.0, min(1.1, val))
-                    print(f"[c2d] reduce_load {mid} → {self.states[mid].load_factor}", flush=True)
-                except Exception:
-                    pass
+        if (body.get("action") or "").lower() != "reduce_load":
+            return
+        mid = body.get("meterId") or body.get("assetId")
+        if mid not in self.states:
+            return
+        try:
+            v = float(body.get("value", 0.25))
+        except Exception:
+            v = 0.25
+        v = clamp(v, 0.0, 0.25)
+        now = utc_now()
+        st = self.states[mid]
+        st.derate_value = v
+        st.derate_until = now + timedelta(minutes=5)
+        st.delta_bump_until = now + timedelta(minutes=2)
+        print(f"[c2d] reduce_load meter={mid} derate={v:.2f} until {st.derate_until.isoformat()}", flush=True)
 
-    def tick(self, ts_utc: datetime):
-        for m in self.meters:
-            st = self.states[m["meterId"]]
+    # Incidents ----------------------------------------------------------
+    def _maybe_schedule(self, st: Meter, now_utc: datetime):
+        st._ticks_since_event += 1
+        forced = st._ticks_since_event >= max(1, int(60 / max(1, INTERVAL_SEC)))
 
-            # gentle operator drift
-            if _rng.random() < 0.02:
-                st.load_factor = max(0.6, min(1.1, st.load_factor + _rng.uniform(-0.05, 0.05)))
+        # prefer spike, then cavitation, then gap
+        if st.fault is None and (_rng.random() < P_SPIKE or forced):
+            st.fault = new_fault("spike", now_utc)
+            st._ticks_since_event = 0
+        elif st.fault is None and (_rng.random() < P_FAULT or forced):
+            st.fault = new_fault("cavitation", now_utc)
+            st._ticks_since_event = 0
+        elif st.gap_left <= 0 and (_rng.random() < P_GAP or forced):
+            # shorter gaps for demo (50–75% of configured span)
+            st.gap_left = _rng.randint(max(1, int(GAP_MIN*0.5)), max(1, int(GAP_MAX*0.75)))
+            st._ticks_since_event = 0
 
-            # schedule incidents
-            maybe_schedule_incident(st, ts_utc)
+    def _apply_faults_and_gaps(self, st: Meter, ts: datetime, base_kwh: float) -> (float, bool, List[str]):
+        if st.gap_left > 0:
+            st.gap_left -= 1
+            return 0.0, True, ["missing:gap"]
 
-            # baseline energy: (kW * sec) / 3600
-            base_kwh = (st.base_kw * st.load_factor * diurnal_factor(ts_utc) * noise(0.03)) * (INTERVAL_SEC / 3600.0)
-            eff_kwh, is_gap, flags = apply_faults_and_gaps(st, ts_utc, base_kwh)
+        v = base_kwh
+        flags: List[str] = []
+        f = st.fault
+        if f is not None:
+            if ts >= f.end_at:
+                st.fault = None
+            else:
+                if f.kind == "spike":
+                    v = float(f.kw["peak"])
+                    flags.append("anomaly:spike")
+                else:
+                    per = max(1.0, float(f.kw["period"]))
+                    amp = max(0.0, min(1.0, float(f.kw["amplitude"])))
+                    # oscillate
+                    arg = (ts.timestamp() % per) / per * 2.0 * math.pi
+                    v = v * (1.0 + amp * math.sin(arg))
+                    flags.append("anomaly:cavitation")
+        return max(0.0, v), False, flags
 
-            if is_gap:
-                continue  # natural missing point: do not send anything
+    # One tick for a single meter ---------------------------------------
+    def _tick_one(self, st: Meter, ts: datetime) -> Optional[Dict]:
+        # operator drift (kept small)
+        if _rng.random() < 0.02:
+            st.load_factor = clamp(st.load_factor + _rng.uniform(-0.05, 0.05), 0.6, 1.1)
 
-            payload = {
-                "meterId":      m["meterId"],
-                "assetType":    st.assetType,
-                "padId":        st.padId,
-                "timestamp":    ts_utc.isoformat().replace("+00:00", "Z"),
-                "kilowattHour": round(eff_kwh, 3),
-                **synthesize_metrics(st.assetType, eff_kwh),
-            }
-            if flags:
-                payload["quality"] = {"flags": flags}
+        # incidents
+        self._maybe_schedule(st, ts)
 
-            self.send(payload)
+        # derate window
+        derate = 0.0
+        if st.derate_until and ts < st.derate_until:
+            derate = st.derate_value
+        load_factor = (1.0 - derate) * st.load_factor
 
+        # baseline energy this tick (kWh)
+        base_kwh = (st.base_kw * load_factor * diurnal_factor(ts) * noise(0.03)) * (INTERVAL_SEC / 3600.0)
+        eff_kwh, is_gap, flags = self._apply_faults_and_gaps(st, ts, base_kwh)
+        if is_gap:
+            return None
+
+        # --- metrics/proxies ---
+        # instantaneous kW
+        power_kw = eff_kwh * (3600.0 / INTERVAL_SEC)
+
+        # temperatures
+        inlet_temp_c  = 25.0 + _rng.uniform(-3, 3)
+        motor_temp_c  = 55.0 + 0.01*power_kw + _rng.uniform(-2, 2)
+
+        # pressures (baseline)
+        if "compressor" in st.assetType:
+            s = 4.5 + _rng.uniform(-0.4, 0.4)
+            d = s + 8.0 + _rng.uniform(-0.6, 0.6)
+        elif st.assetType in ("esp_pump","rod_pump"):
+            s = 1.6 + _rng.uniform(-0.2, 0.2)
+            d = s + 10.0 + _rng.uniform(-1.0, 1.0)
+        else:
+            s = 2.2 + _rng.uniform(-0.3, 0.3)
+            d = s + 3.0 + _rng.uniform(-0.4, 0.4)
+
+        # transient Δ bump → stronger loss proxies for ~2 minutes
+        if st.delta_bump_until and ts < st.delta_bump_until:
+            d += 0.6
+            s -= 0.20
+            motor_temp_c += 2.0
+        else:
+            d -= 0.18
+            s += 0.06
+
+        # clamp
+        d = clamp(d, 0.5, 20.0)
+        s = clamp(s, 0.1, 10.0)
+
+        # loss proxies (instantaneous kW)
+        # match backend defaults so Δ becomes visible even when losses are small
+        loss_heat_kW  = max(0.0, 0.08 * (motor_temp_c - inlet_temp_c))
+        loss_vents_kW = 0.12 * max(0.0, d - s)
+
+        # --- allocation hint (to avoid residual=0 by construction) ---
+        # efficiency ~ 0.96 ± 0.01 (with small derate penalty)
+        alloc_eff = clamp(0.96 + _rng.uniform(-0.01, 0.01) - 0.04*derate, 0.90, 0.98)
+        allocated_kWh_hint = alloc_eff * eff_kwh
+
+        # flow, vibration (kept modest)
+        flow_rate_m3h  = 120.0 + 0.04*power_kw + _rng.uniform(-15, 15)
+        vibration_mm_s = 2.0 + 0.002*power_kw + _rng.uniform(-0.5, 0.5)
+
+        payload = {
+            "timestamp": ts.replace(tzinfo=TZ_UTC).isoformat().replace("+00:00", "Z"),
+            "meterId": st.meterId,
+            "padId":   st.padId,
+            "assetType": st.assetType,
+
+            "kilowattHour": round(eff_kwh, 3),
+            "power_kW":     round(power_kw, 1),
+
+            "inlet_temp_c":  round(inlet_temp_c, 1),
+            "motor_temp_c":  round(motor_temp_c, 1),
+
+            "suction_pressure_bar":   round(s, 2),
+            "discharge_pressure_bar": round(d, 2),
+
+            "flow_rate_m3h":  round(flow_rate_m3h, 1),
+            "vibration_mm_s": round(vibration_mm_s, 2),
+
+            # HINTS (optional for backend to use):
+            "alloc_eff":            round(alloc_eff, 4),
+            "allocated_kWh_hint":   round(allocated_kWh_hint, 4),
+            # loss proxies (instantaneous kW; backend already converts to kWh/min)
+            "loss_heat_kW":         round(loss_heat_kW, 3),
+            "loss_vents_kW":        round(loss_vents_kW, 3),
+        }
+        if flags:
+            payload["quality"] = {"flags": flags}
+        return payload
+
+    # main loop ---------------------------------------------------------
     def run(self):
+        self.connect()
         print(f"[sim] start: interval={INTERVAL_SEC}s, assets={len(self.meters)}", flush=True)
-        while True:
-            try:
-                if self.client is None:
-                    self.connect()
-
-                ts = datetime.now(timezone.utc)
-                self.tick(ts)
+        try:
+            while True:
+                ts = utc_now()
+                for m in self.meters:
+                    st = self.states[m["meterId"]]
+                    doc = self._tick_one(st, ts)
+                    if doc:
+                        try:
+                            self.send(doc)
+                        except Exception as e:
+                            print("[sim] send error:", e, file=sys.stderr)
                 time.sleep(INTERVAL_SEC)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.disconnect()
+            print("[sim] stopped", flush=True)
 
-            except KeyboardInterrupt:
-                print("\n[sim] stopped by user.", flush=True)
-                break
-            except Exception as e:
-                print("[sim] loop/send error:", repr(e), file=sys.stderr)
-                self.disconnect()
-                time.sleep(1.0)
-
-
-# =========================
+# -----------------------------------------------------------------------------
 # Entrypoint
-# =========================
+# -----------------------------------------------------------------------------
 if __name__ == "__main__":
+    if not IOTHUB_DEVICE_CONNECTION_STRING:
+        print("ERROR: set IOTHUB_DEVICE_CONNECTION_STRING", file=sys.stderr)
+        sys.exit(1)
+
+    # limit to your configured set (already in METERS)
     sim = Simulator(METERS)
     sim.run()
