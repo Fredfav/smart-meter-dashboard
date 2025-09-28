@@ -48,21 +48,45 @@ def utc_now() -> datetime:
 # Simulation parameters Lively demo floor (more visible motion + more frequent incidents)
 # =========================
 # sampling
+#INTERVAL_SEC=5
+# baseline (keep values readable; ~20 kWh per 5s tick)
+#DEFAULT_BASE_KW=15000
+# correct for 12 ticks/min (original / 12)
+#SPIKE_RATE_PER_HR=4.8
+#FAULT_RATE_PER_HR=1.0
+#GAP_RATE_PER_HR=2.4
+# durations (seconds) – keep about the same
+#SPIKE_DUR_MIN=60
+#SPIKE_DUR_MAX=60
+#FAULT_DUR_MIN=45
+#FAULT_DUR_MAX=90
+# gaps (in ticks now; 5s per tick) → 1–3 minutes
+#GAP_MIN=6
+#GAP_MAX=6
+# feel free to leave the seed; change it to vary the run
+#SIM_SEED=99
+
+# =========================
+# Simulation parameters for 2x 30s spikes per 5 mins
+# =========================
+# sampling
 INTERVAL_SEC=5
 # baseline (keep values readable; ~20 kWh per 5s tick)
 DEFAULT_BASE_KW=15000
-# correct for 12 ticks/min (original / 12)
-SPIKE_RATE_PER_HR=1.0
-FAULT_RATE_PER_HR=1.0
-GAP_RATE_PER_HR=0.35
-# durations (seconds) – keep about the same
-SPIKE_DUR_MIN=10
-SPIKE_DUR_MAX=20
+# 2 events per 5 min / 5 meters = ((60/5)*2)/5 = 4.8
+SPIKE_RATE_PER_HR=4.8
+# Disable other faults to focus on spikes and gaps
+FAULT_RATE_PER_HR=0.01
+# An event of 30s needs to start every 30s. Rate per meter = (3600/30)/5 meters = 24
+GAP_RATE_PER_HR=24.0
+# durations (seconds)
+SPIKE_DUR_MIN=30
+SPIKE_DUR_MAX=30
 FAULT_DUR_MIN=45
 FAULT_DUR_MAX=90
-# gaps (in ticks now; 5s per tick) → 1–3 minutes
+# gaps (in ticks now; 5s per tick) -> 30 seconds = 6 ticks
 GAP_MIN=6
-GAP_MAX=18
+GAP_MAX=6
 # feel free to leave the seed; change it to vary the run
 SIM_SEED=99
 
@@ -205,16 +229,24 @@ class Simulator:
     # Incidents ----------------------------------------------------------
     def _maybe_schedule(self, st: Meter, now_utc: datetime):
         st._ticks_since_event += 1
-        forced = st._ticks_since_event >= max(1, int(60 / max(1, INTERVAL_SEC)))
+        forced = st._ticks_since_event >= max(1, int(180 / max(1, INTERVAL_SEC)))
+
+        # --- START CHANGE ---
+        # Check if another meter already has an active spike
+        is_spike_active_elsewhere = any(
+            s.fault and s.fault.kind == "spike" for s in self.states.values()
+        )
+        # --- END CHANGE ---
 
         # prefer spike, then cavitation, then gap
-        if st.fault is None and (_rng.random() < P_SPIKE or forced):
+        # --- MODIFIED LINE ---
+        if st.fault is None and not is_spike_active_elsewhere and (_rng.random() < P_SPIKE or forced):
             st.fault = new_fault("spike", now_utc)
             st._ticks_since_event = 0
-        elif st.fault is None and (_rng.random() < P_FAULT or forced):
+        elif st.fault is None and (_rng.random() < P_FAULT or (forced and not is_spike_active_elsewhere)):
             st.fault = new_fault("cavitation", now_utc)
             st._ticks_since_event = 0
-        elif st.gap_left <= 0 and (_rng.random() < P_GAP or forced):
+        elif st.gap_left <= 0 and (_rng.random() < P_GAP or (forced and not is_spike_active_elsewhere)):
             # shorter gaps for demo (50–75% of configured span)
             st.gap_left = _rng.randint(max(1, int(GAP_MIN*0.5)), max(1, int(GAP_MAX*0.75)))
             st._ticks_since_event = 0

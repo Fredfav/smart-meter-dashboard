@@ -67,12 +67,41 @@ function PlanCards({ actions, assetId, execData }) {
     }}>{good ? "OK" : "Error"}</span>
   );
 
-  const isOk = (r) =>
-    r?.ok === true ||
-    (typeof r?.status === "number" && r.status >= 200 && r.status < 300) ||
-    (r?.response?.status >= 200 && r?.response?.status < 300) ||
-    r?.response?.body?.success === true ||
-    r?.response?.body?.ok === true;
+  const truthy = (v) =>
+    v === true || v === 1 || v === "1" ||
+    String(v).toLowerCase() === "true" ||
+    String(v).toLowerCase() === "ok" ||
+    String(v).toLowerCase() === "success" ||
+    String(v).toLowerCase() === "completed";
+
+  const falsy = (v) =>
+    v === false || v === 0 || v === "0" ||
+    String(v).toLowerCase() === "false" ||
+    String(v).toLowerCase() === "fail" ||
+    String(v).toLowerCase() === "failed" ||
+    String(v).toLowerCase() === "error";
+
+  const getStatus = (a) =>
+    (typeof a?.status === "number" && a.status) ||
+    (typeof a?.response?.status === "number" && a.response.status) ||
+    (typeof a?.response?.statusCode === "number" && a.response.statusCode) ||
+    (typeof a?.response?.body?.status === "number" && a.response.body.status) ||
+    undefined;
+
+  const bodySaysOk = (a) => {
+    const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
+    return truthy(b.success) || truthy(b.ok) || truthy(b.executed) || truthy(b.completed);
+  };
+
+  const isOk = (a) => {
+    const st = getStatus(a);
+    if (a?.ok === true) return true;
+    if (typeof st === "number" && st >= 200 && st < 300) return true;
+    if (bodySaysOk(a)) return true;
+    if (a?.ok === false) return false;
+    if (typeof st === "number" && st >= 400) return false;
+    return false; // default to false if ambiguous in the UI badge
+  };
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
@@ -132,19 +161,18 @@ export default function PmAlertPanel({
   onClose,
   onAfterAction,
   onIndexChange,
-  padHint,
-  padBalance,      // { padId, delta_pct, status, last_reconciled_at, ... }
-  onOpenPadDrawer,            // function to open the Pad Balance drawer
-  disableBackdropClose=false  // optional: keep drawer open on backdrop click
+  padHint,            // <-- prefer THIS
+  padBalance,         // { padId, summary{...}, series: [...] }
+  onOpenPadDrawer,
+  disableBackdropClose=false
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
   const [execData, setExecData] = useState(null);
 
   const base = apiBase ? apiBase.replace(/\/$/, "") : "";
-  // NOTE: respecter la casse de vos Functions
-  const execUrl = `${base}/api/ExecuteAlertPlan`; // ajuste si besoin
-  const ackUrl  = `${base}/api/AckAlert`;         // ajuste si besoin
+  const execUrl = `${base}/api/ExecuteAlertPlan`;
+  const ackUrl  = `${base}/api/AckAlert`;
 
   if (!open || !alerts || alerts.length === 0) return null;
 
@@ -191,105 +219,97 @@ export default function PmAlertPanel({
       let body; try { body = JSON.parse(text); } catch { body = { raw: text, status: res.status }; }
       if (!res.ok) throw new Error(body?.error || `Execute failed (${res.status})`);
 
-      // ---- Robust normalization of executed actions ----
+      // normalize results
+      const candidateArrays = [
+        body?.evidence?.executed_actions,
+        body?.evidence?.executedActions,
+        body?.executed_actions,
+        body?.actions,
+        body?.result?.executed_actions,
+        body?.result?.actions
+      ];
+      const rawExec = candidateArrays.find((arr) => Array.isArray(arr)) || [];
 
-    // ---- Robust normalization of executed actions with name fallback ----
+      const truthy = (v) =>
+        v === true || v === 1 || v === "1" ||
+        String(v).toLowerCase() === "true" ||
+        String(v).toLowerCase() === "ok" ||
+        String(v).toLowerCase() === "success" ||
+        String(v).toLowerCase() === "completed";
 
-// first array we can find
-const candidateArrays = [
-  body?.evidence?.executed_actions,
-  body?.evidence?.executedActions,
-  body?.executed_actions,
-  body?.actions,
-  body?.result?.executed_actions,
-  body?.result?.actions
-];
-const rawExec = candidateArrays.find((arr) => Array.isArray(arr)) || [];
+      const falsy = (v) =>
+        v === false || v === 0 || v === "0" ||
+        String(v).toLowerCase() === "false" ||
+        String(v).toLowerCase() === "fail" ||
+        String(v).toLowerCase() === "failed" ||
+        String(v).toLowerCase() === "error";
 
-// success inference (unchanged)
-const truthy = (v) =>
-  v === true || v === 1 || v === "1" ||
-  String(v).toLowerCase() === "true" ||
-  String(v).toLowerCase() === "ok" ||
-  String(v).toLowerCase() === "success" ||
-  String(v).toLowerCase() === "completed";
+      const getStatus = (a) =>
+        (typeof a?.status === "number" && a.status) ||
+        (typeof a?.response?.status === "number" && a.response.status) ||
+        (typeof a?.response?.statusCode === "number" && a.response.statusCode) ||
+        (typeof a?.response?.body?.status === "number" && a.response.body.status) ||
+        undefined;
 
-const falsy = (v) =>
-  v === false || v === 0 || v === "0" ||
-  String(v).toLowerCase() === "false" ||
-  String(v).toLowerCase() === "fail" ||
-  String(v).toLowerCase() === "failed" ||
-  String(v).toLowerCase() === "error";
+      const bodySaysOk = (a) => {
+        const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
+        return truthy(b.success) || truthy(b.ok) || truthy(b.executed) || truthy(b.completed);
+      };
 
-const getStatus = (a) =>
-  (typeof a?.status === "number" && a.status) ||
-  (typeof a?.response?.status === "number" && a.response.status) ||
-  (typeof a?.response?.statusCode === "number" && a.response.statusCode) ||
-  (typeof a?.response?.body?.status === "number" && a.response.body.status) ||
-  undefined;
+      const bodySaysFail = (a) => {
+        const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
+        return falsy(b.success) || falsy(b.ok) || falsy(b.executed) || falsy(b.completed);
+      };
 
-const bodySaysOk = (a) => {
-  const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
-  return truthy(b.success) || truthy(b.ok) || truthy(b.executed) || truthy(b.completed);
-};
-const bodySaysFail = (a) => {
-  const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
-  return falsy(b.success) || falsy(b.ok) || falsy(b.executed) || falsy(b.completed);
-};
-const hasErrorFlag = (a) => !!(a?.error || a?.reason || a?.response?.body?.error || a?.response?.body?.message);
+      const hasErrorFlag = (a) => !!(a?.error || a?.reason || a?.response?.body?.error || a?.response?.body?.message);
 
-const overallHttpOk = res.status >= 200 && res.status < 300;
-const inferOk = (a) => {
-  const st = getStatus(a);
-  if (a?.ok === true) return true;
-  if (typeof st === "number" && st >= 200 && st < 300) return true;
-  if (bodySaysOk(a)) return true;
-  if (a?.ok === false) return false;
-  if (typeof st === "number" && st >= 400) return false;
-  if (bodySaysFail(a) || hasErrorFlag(a)) return false;
-  return overallHttpOk; // ambiguous → trust overall HTTP
-};
+      const overallHttpOk = res.status >= 200 && res.status < 300;
+      const inferOk = (a) => {
+        const st = getStatus(a);
+        if (a?.ok === true) return true;
+        if (typeof st === "number" && st >= 200 && st < 300) return true;
+        if (bodySaysOk(a)) return true;
+        if (a?.ok === false) return false;
+        if (typeof st === "number" && st >= 400) return false;
+        if (bodySaysFail(a) || hasErrorFlag(a)) return false;
+        return overallHttpOk;
+      };
 
-// name fallback: use proposed actions order when missing
-const proposedFns = Array.isArray(meta?.proposed) ? meta.proposed.map(p => String(p?.function || "")) : [];
+      const proposedFns = Array.isArray(meta?.proposed) ? meta.proposed.map(p => String(p?.function || "")) : [];
+      const norm = (a = {}, idx = 0) => {
+        const primary =
+          a.function || a.name || a.action || a.tool || a.type ||
+          a?.args?.function || a?.args?.action || "";
+        const fallback = proposedFns[idx] || "action";
+        const fnName = String(primary || fallback);
 
-const norm = (a = {}, idx = 0) => {
-  const primary =
-    a.function || a.name || a.action || a.tool || a.type ||
-    a?.args?.function || a?.args?.action || "";
+        return {
+          function: fnName,
+          ok: inferOk(a),
+          status: getStatus(a),
+          response: a.response || (a.body ? { body: a.body } : undefined),
+          args: a.args,
+          error: a.error,
+          reason: a.reason
+        };
+      };
 
-  const fallback = proposedFns[idx] || "action";
-  const fnName = String(primary || fallback);
+      const executed_actions = rawExec.map((a, i) => norm(a, i));
+      const ticketId =
+        body?.ticketId ||
+        body?.evidence?.ticketId ||
+        executed_actions.find((x) => x.function === "create_maintenance_ticket")?.response?.body?._id ||
+        null;
 
-  return {
-    function: fnName,
-    ok: inferOk(a),
-    status: getStatus(a),
-    response: a.response || (a.body ? { body: a.body } : undefined),
-    args: a.args,
-    error: a.error,
-    reason: a.reason
-  };
-};
+      setExecData({
+        ok: true,
+        status: res.status,
+        raw: body,
+        executed_actions,
+        ticketId
+      });
 
-const executed_actions = rawExec.map((a, i) => norm(a, i));
-
-const ticketId =
-  body?.ticketId ||
-  body?.evidence?.ticketId ||
-  executed_actions.find((x) => x.function === "create_maintenance_ticket")?.response?.body?._id ||
-  null;
-
-setExecData({
-  ok: true,
-  status: res.status,
-  raw: body,
-  executed_actions,
-  ticketId
-});
-
-onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
-
+      onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
     } catch (e) {
       setExecData({ ok:false, error: String(e?.message || e) });
       setErr(String(e?.message || e));
@@ -319,10 +339,12 @@ onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
   const hasNext = safeIndex + 1 < alerts.length;
 
   const renderPadBalanceChip = () => {
-    const padId = (padBalance?.padId || padHint || "").replace(/^pad[-\s]?/i, "").toUpperCase();
-    const have = !!padBalance && typeof padBalance.delta_pct === "number";
-    const delta = have ? `${padBalance.delta_pct.toFixed(1)}%` : "…";
-    const status = have ? (padBalance.status || "OK") : "loading…";
+    // ← prefer alert padHint first
+    const pad = (padHint || padBalance?.padId || "").replace(/^pad[-\s]?/i, "").toUpperCase();
+    const s = padBalance?.summary || {};
+    const have = typeof s.delta_pct === "number";
+    const delta = have ? `${s.delta_pct.toFixed(1)}%` : "…";
+    const status = (padBalance?.status || "OK").toUpperCase();
     const icon = have ? (status === "OK" ? "🟢" : status === "WATCH" ? "🟠" : "🔴") : "⏳";
 
     return (
@@ -333,7 +355,7 @@ onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
           onClick={() => onOpenPadDrawer && onOpenPadDrawer()}
           style={{ padding:"4px 10px", borderRadius:8, border:"1px solid #cbd5e1", background:"#f1f5f9", cursor:"pointer" }}
         >
-          {icon} {`Pad-${padId || "?"} ${status} (Δ ${delta})`}
+          {icon} {`Pad-${pad || "?"} ${status} (Δ ${delta})`}
         </button>
         <a
           href="#"
@@ -345,7 +367,6 @@ onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
       </div>
     );
   };
-
 
   return (
     <div>
@@ -412,7 +433,7 @@ onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
                 ))}
               </div>
 
-              {/* NEW: Pad balance chip + link */}
+              {/* Pad balance chip + link */}
               {renderPadBalanceChip()}
             </div>
           )}

@@ -607,7 +607,13 @@ function App() {
   const [padId, setPadId] = useState(null); // legacy id (numeric-ish); keep for backward compat but start null
   const [padBalance, setPadBalance] = useState(null);
   const [padDrawerOpen, setPadDrawerOpen] = useState(false);
-  const [padKey, setPadKey] = useState(null);
+  const [selectedPadKey, setSelectedPadKey] = useState(null);
+
+  // stable click handler so scope is never weird/minified
+  const handlePadClick = React.useCallback((clickedPadId) => {
+    setSelectedPadKey(clickedPadId);
+    setPadDrawerOpen(true);
+  }, []);
 
   // Header KPI (persisted from backend)
   const [kpi, setKpi] = useState({ usd_protected: 0, co2e_avoided_t: 0, actions: 0 });
@@ -615,6 +621,26 @@ function App() {
   const { alerts, latest, count, hasAlert, refresh, markSeen } = usePmAlertFeed(API_BASE, 15000);
   const [pmOpen, setPmOpen] = useState(false);
   const [pmIndex, setPmIndex] = useState(0);
+
+  const currentAlert = pmOpen && alerts && alerts.length ? alerts[pmIndex] : null;
+  const currentAlertAsset =
+    currentAlert?.assetId ||
+    currentAlert?.meterId ||
+    currentAlert?.evidence?.assetId ||
+    currentAlert?.evidence?.meterId ||
+    "";
+
+  const alertPadHint =
+    (currentAlertAsset && METER_TO_PAD[currentAlertAsset])
+      ? METER_TO_PAD[currentAlertAsset]
+      : selectedPadKey;
+
+  const handleOpenAlertPadDrawer = () => {
+    if (alertPadHint && alertPadHint !== selectedPadKey) {
+      setSelectedPadKey(alertPadHint);
+    }
+    setPadDrawerOpen(true);
+  };
 
   // when clicking the bell, open on the newest unseen (latest)
   const openDrawer = () => {
@@ -639,10 +665,10 @@ useEffect(() => {
     "";
 
   const mappedPad = chosenMeter && METER_TO_PAD[chosenMeter];
-  if (mappedPad && mappedPad !== padKey) {
-    setPadKey(mappedPad);
+  if (mappedPad && mappedPad !== selectedPadKey) {
+    setSelectedPadKey(mappedPad);
   }
-}, [selectedMeterId, latest, padKey]);
+}, [selectedMeterId, latest, selectedPadKey]);
 
 // fetch pads list (every 2 min) so chips populate
 useEffect(() => {
@@ -661,37 +687,72 @@ useEffect(() => {
   return () => { stop = true; window.clearInterval(id); };
 }, []);
 
-useEffect(() => {
+React.useEffect(() => {
   let cancelled = false;
+
   async function pullPad() {
     try {
-      if (!padKey) return;
-      const qs = new URLSearchParams({ padId: padKey, window: "15m" }).toString();
-      const res = await fetch(`/api/GetPadBalance?${qs}`); // relative path → proxy handles CORS
+      if (!selectedPadKey) return;
+      const qs = new URLSearchParams({ padId: selectedPadKey, window: "15m" }).toString();
+      const res = await fetch(`/api/GetPadBalance?${qs}`);
       if (!res.ok) { if (!cancelled) setPadBalance(null); return; }
-      const body = await res.json();
-      if (!cancelled) setPadBalance({ padId: padKey, ...body });
-    } catch { if (!cancelled) setPadBalance(null); }
+      const raw = await res.json();
+
+      const srcSummary = raw.summary ?? raw;
+      const summary = {
+        E_in_kW:          srcSummary.E_in_kW ?? srcSummary.inlet_kW ?? srcSummary.avg_in_kW ?? null,
+        E_lifted_kW:      srcSummary.E_lifted_kW ?? srcSummary.allocated_kW ?? srcSummary.alloc_kW ?? null,
+        E_loss_heat_kW:   srcSummary.E_loss_heat_kW ?? srcSummary.loss_heat_kW ?? srcSummary.heat_kW ?? null,
+        E_loss_vents_kW:  srcSummary.E_loss_vents_kW ?? srcSummary.loss_vents_kW ?? srcSummary.vents_kW ?? null,
+        E_residual_kW:    srcSummary.E_residual_kW ?? srcSummary.residual_kW ?? null,
+        E_in_kWh:         srcSummary.E_in_kWh ?? null,
+        E_lifted_kWh:     srcSummary.E_lifted_kWh ?? null,
+        E_loss_heat_kWh:  srcSummary.E_loss_heat_kWh ?? null,
+        E_loss_vents_kWh: srcSummary.E_loss_vents_kWh ?? null,
+        E_recycle_kWh:    srcSummary.E_recycle_kWh ?? null,
+        delta_pct:        srcSummary.delta_pct ?? 0
+      };
+
+      const rawSeries = raw.series ?? raw.buckets ?? [];
+      const series = Array.isArray(rawSeries)
+        ? rawSeries.map(b => ({
+            ts: b.ts || b.timestamp,
+            E_in_kW:   b.E_in_kW ?? b.inlet_kW ?? null,
+            E_alloc_kW: b.E_alloc_kW ?? b.allocated_kW ?? b.alloc_kW ?? null,
+            delta_pct: b.delta_pct ?? null
+          }))
+          .filter(b => b.ts)
+        : [];
+
+      const model = {
+        padId: selectedPadKey,
+        window: raw.window ?? "15m",
+        status: raw.status ?? srcSummary.status ?? "OK",
+        summary,
+        series
+      };
+
+      if (!cancelled) setPadBalance(model);
+    } catch (e) {
+      if (!cancelled) setPadBalance(null);
+    }
   }
+
   pullPad();
   const id = window.setInterval(pullPad, 45000);
   return () => { cancelled = true; window.clearInterval(id); };
-}, [padKey]);
+}, [selectedPadKey]);
 
 useEffect(() => {
-  if (!padKey && Array.isArray(pads) && pads.length) setPadKey(pads[0]); // first pad
-}, [pads, padKey]);
+  if (!selectedPadKey && Array.isArray(pads) && pads.length) setSelectedPadKey(pads[0]); // first pad 
+}, [pads, selectedPadKey]);
 
-// keep old padId in sync with padKey so any legacy code fetches the right pad
+// keep old padId in sync with selectedPadKey so any legacy code fetches the right pad
 useEffect(() => {
-  if (!padKey) return;
-  const numeric = padKey.replace(/^pad[-_]?/i, "");
+  if (!selectedPadKey) return;
+  const numeric = selectedPadKey.replace(/^pad[-_]?/i, "");
   if (numeric && numeric !== String(padId || "")) setPadId(numeric);
-}, [padKey]);
-
-useEffect(() => {
-  if (!padKey) setPadKey("pad-3");
-}, [padKey]);
+}, [selectedPadKey]);
 
 // poll pad balances for all pads (every 60s)
 useEffect(() => {
@@ -784,8 +845,8 @@ useEffect(() => {
    */
   useEffect(() => {
     let cancelled = false;
-    // if the new padKey driver is active, or there is no legacy padId yet, do nothing
-    if (padKey) return;
+    // if the new selectedPadKey driver is active, or there is no legacy padId yet, do nothing
+    if (selectedPadKey) return;
     if (!padId) return;
 
     async function fetchPadBalance() {
@@ -827,7 +888,7 @@ useEffect(() => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [padId, padKey]); // ← si tu changes de pad, on relance le poll ciblé
+  }, [padId, selectedPadKey]); // ← si tu changes de pad, on relance le poll ciblé
 
   // Poll the KPI every 60 seconds
   useEffect(() => {
@@ -1151,9 +1212,9 @@ const fleetSummary = (() => {
         <div style={{ display:"flex", alignItems:"center", gap: 8, flexWrap:"wrap" }}>
           {pads.map(padId => (
             <PadChip
-              key={id}
-              bal={padBalancesMap[id] || { padId:id, status: "loading…" }}
-              onClick={() => { setPadKey(id); setPadDrawerOpen(true); }}
+              key={padId}
+              bal={padBalancesMap[padId] || { padId, status: "loading…" }}
+              onClick={() => handlePadClick(padId)}
             />
           ))}
           <AlertBellInline hasAlert={hasAlert} count={count} onClick={openDrawer} />
@@ -1162,31 +1223,21 @@ const fleetSummary = (() => {
 
       {/* Pad Balance drawer */}
       {padDrawerOpen && (
-          <>
-            <div
-              onClick={() => setPadDrawerOpen(false)}
-              style={{ position:"fixed", inset:0, zIndex:2990, background:"rgba(15,23,42,0.45)" }}
-            />
-            <div style={{
-              position:"fixed", top:0, right:0, width:420, height:"100vh",
-              background:"#fff", borderLeft:"1px solid #e5e7eb",
-              boxShadow:"-12px 0 32px rgba(0,0,0,0.12)", padding:16, zIndex:3000, overflow:"auto"
-            }}>
-              <h3 style={{ margin:0 }}>{String(padKey || padBalance?.padId || "PAD").toUpperCase()} · Energy Reconciliation</h3>
-              {/* summary + stacked bar + table using padBalance (guard for null) */}
-              {!padBalance ? (
-                <p style={{ color:"#64748b" }}>Loading reconciliation…</p>
-              ) : (
-                <>
-                  <p style={{ color:"#334155" }}>
-                    Window: {padBalance.window || "15m"} · Δ = <b>{Number(padBalance.delta_pct||0).toFixed(1)}%</b> · Status: <b>{padBalance.status}</b>
-                  </p>
-                  {/* ...your existing drawer content (summary/series) here... */}
-                </>
-              )}
-            </div>
-          </>
-        )}
+        <>
+          {/* Backdrop remains the same */}
+          <div
+            onClick={() => setPadDrawerOpen(false)}
+            style={{ position:"fixed", inset:0, zIndex:2990, background:"rgba(15,23,42,0.45)" }}
+          />
+          
+          {/* The actual Drawer component */}
+          <PadBalanceDrawer
+            open={padDrawerOpen}
+            onClose={() => setPadDrawerOpen(false)}
+            model={padBalancesMap[selectedPadKey]}
+          />
+        </>
+      )}
 
       {/* Alert Panel (unchanged) */}
       {pmOpen && alerts && alerts.length > 0 && (
@@ -1199,9 +1250,9 @@ const fleetSummary = (() => {
             onClose={() => setPmOpen(false)}
             onAfterAction={() => {}}
             onIndexChange={(i) => { setPmIndex(i); const cur = alerts[i]; if (cur?._id) markSeen(cur._id); }}
-            padHint={padKey}            // ← NEW: hint the current pad id (e.g., "pad-2")
+            padHint={alertPadHint}            // ← NEW: hint the current pad id (e.g., "pad-2")
             padBalance={padBalance}
-            onOpenPadDrawer={() => setPadDrawerOpen(true)}
+            onOpenPadDrawer={handleOpenAlertPadDrawer}
           />
         </ErrorBoundary>
       )}
