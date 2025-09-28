@@ -658,17 +658,16 @@ const [pads, setPads] = useState([]);           // e.g., ["pad-1","pad-3","pad-5
 const [padBalancesMap, setPadBalancesMap] = useState({}); // { "pad-3": {...}, ... }
 
 useEffect(() => {
-  // priority: user’s selected meter → latest alert’s meter → keep current
-  const chosenMeter =
-    (selectedMeterId && selectedMeterId.trim()) ||
-    (latest && (latest.assetId || latest.meterId)) ||
-    "";
+  // Only sync the PAD when the user changes the asset filter dropdown.
+  const meterId = selectedMeterId && selectedMeterId.trim();
+  if (!meterId) return; // Do nothing if "All Assets" is selected.
 
-  const mappedPad = chosenMeter && METER_TO_PAD[chosenMeter];
+  const mappedPad = METER_TO_PAD[meterId];
   if (mappedPad && mappedPad !== selectedPadKey) {
     setSelectedPadKey(mappedPad);
   }
-}, [selectedMeterId, latest, selectedPadKey]);
+}, [selectedMeterId]); // This now ONLY runs when the dropdown value changes.
+
 
 // fetch pads list (every 2 min) so chips populate
 useEffect(() => {
