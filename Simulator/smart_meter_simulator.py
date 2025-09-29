@@ -45,28 +45,6 @@ def utc_now() -> datetime:
 # (Some legacy presets are commented-out just above; your selected block is below)
 
 # =========================
-# Simulation parameters Lively demo floor (more visible motion + more frequent incidents)
-# =========================
-# sampling
-#INTERVAL_SEC=5
-# baseline (keep values readable; ~20 kWh per 5s tick)
-#DEFAULT_BASE_KW=15000
-# correct for 12 ticks/min (original / 12)
-#SPIKE_RATE_PER_HR=4.8
-#FAULT_RATE_PER_HR=1.0
-#GAP_RATE_PER_HR=2.4
-# durations (seconds) – keep about the same
-#SPIKE_DUR_MIN=60
-#SPIKE_DUR_MAX=60
-#FAULT_DUR_MIN=45
-#FAULT_DUR_MAX=90
-# gaps (in ticks now; 5s per tick) → 1–3 minutes
-#GAP_MIN=6
-#GAP_MAX=6
-# feel free to leave the seed; change it to vary the run
-#SIM_SEED=99
-
-# =========================
 # Simulation parameters for 2x 30s spikes per 5 mins
 # =========================
 # sampling
@@ -151,7 +129,7 @@ class Meter:
     __slots__ = (
         "meterId","assetType","padId","base_kw","load_factor",
         "fault","gap_left","derate_value","derate_until","delta_bump_until",
-        "_ticks_since_event"
+        "efficiency_factor", "_ticks_since_event"
     )
     def __init__(self, cfg: Dict):
         self.meterId     = cfg["meterId"]
@@ -165,6 +143,8 @@ class Meter:
         self.derate_value   = 0.0
         self.derate_until   = None
         self.delta_bump_until = None
+        # --- NEW: Dynamic efficiency factor for delta simulation ---
+        self.efficiency_factor = 1.0
         # demo pacing: ensure something happens roughly once a minute
         self._ticks_since_event = 0
 
@@ -176,6 +156,7 @@ class Simulator:
         self.states: Dict[str, Meter] = {m["meterId"]: Meter(m) for m in meters}
         self.meters = meters
         self.client = None
+        self.last_spike_time: Optional[datetime] = None
 
     # IoT Hub ------------------------------------------------------------
     def connect(self):
@@ -231,23 +212,26 @@ class Simulator:
         st._ticks_since_event += 1
         forced = st._ticks_since_event >= max(1, int(180 / max(1, INTERVAL_SEC)))
 
-        # --- START CHANGE ---
-        # Check if another meter already has an active spike
+        # --- Spike Logic with Cooldown ---
+        can_schedule_spike = True
+        # Enforce a 150-second (2.5 minute) global cooldown between spikes
+        if self.last_spike_time:
+            if (now_utc - self.last_spike_time).total_seconds() < 150:
+                can_schedule_spike = False
+
         is_spike_active_elsewhere = any(
             s.fault and s.fault.kind == "spike" for s in self.states.values()
         )
-        # --- END CHANGE ---
 
         # prefer spike, then cavitation, then gap
-        # --- MODIFIED LINE ---
-        if st.fault is None and not is_spike_active_elsewhere and (_rng.random() < P_SPIKE or forced):
+        if st.fault is None and can_schedule_spike and not is_spike_active_elsewhere and (_rng.random() < P_SPIKE or forced):
             st.fault = new_fault("spike", now_utc)
+            self.last_spike_time = now_utc # <-- Track the time of this new spike
             st._ticks_since_event = 0
         elif st.fault is None and (_rng.random() < P_FAULT or (forced and not is_spike_active_elsewhere)):
             st.fault = new_fault("cavitation", now_utc)
             st._ticks_since_event = 0
         elif st.gap_left <= 0 and (_rng.random() < P_GAP or (forced and not is_spike_active_elsewhere)):
-            # shorter gaps for demo (50–75% of configured span)
             st.gap_left = _rng.randint(max(1, int(GAP_MIN*0.5)), max(1, int(GAP_MAX*0.75)))
             st._ticks_since_event = 0
 
@@ -262,17 +246,25 @@ class Simulator:
         if f is not None:
             if ts >= f.end_at:
                 st.fault = None
+                # Recovery will start on the next tick
             else:
+                # --- NEW: Suppress efficiency factor during faults ---
                 if f.kind == "spike":
                     v = float(f.kw["peak"])
                     flags.append("anomaly:spike")
+                    st.efficiency_factor = _rng.uniform(0.4, 0.6) # Severe inefficiency
                 else:
                     per = max(1.0, float(f.kw["period"]))
                     amp = max(0.0, min(1.0, float(f.kw["amplitude"])))
-                    # oscillate
                     arg = (ts.timestamp() % per) / per * 2.0 * math.pi
                     v = v * (1.0 + amp * math.sin(arg))
                     flags.append("anomaly:cavitation")
+                    st.efficiency_factor = _rng.uniform(0.8, 0.9) # Moderate inefficiency
+        else:
+            # --- NEW: Gradual recovery of efficiency factor ---
+            if st.efficiency_factor < 1.0:
+                st.efficiency_factor = min(1.0, st.efficiency_factor + 0.05)
+
         return max(0.0, v), False, flags
 
     # One tick for a single meter ---------------------------------------
@@ -329,14 +321,14 @@ class Simulator:
         s = clamp(s, 0.1, 10.0)
 
         # loss proxies (instantaneous kW)
-        # match backend defaults so Δ becomes visible even when losses are small
         loss_heat_kW  = max(0.0, 0.08 * (motor_temp_c - inlet_temp_c))
         loss_vents_kW = 0.12 * max(0.0, d - s)
 
-        # --- allocation hint (to avoid residual=0 by construction) ---
-        # efficiency ~ 0.96 ± 0.01 (with small derate penalty)
-        alloc_eff = clamp(0.96 + _rng.uniform(-0.01, 0.01) - 0.04*derate, 0.90, 0.98)
-        allocated_kWh_hint = alloc_eff * eff_kwh
+        # --- allocation hint (now based on dynamic efficiency factor) ---
+        # Normal variance is still applied for realism
+        normal_variance = 0.96 + _rng.uniform(-0.01, 0.01) - 0.04*derate
+        # The hint is what *should have been* allocated based on expected draw and current efficiency
+        allocated_kWh_hint = base_kwh * st.efficiency_factor * normal_variance
 
         # flow, vibration (kept modest)
         flow_rate_m3h  = 120.0 + 0.04*power_kw + _rng.uniform(-15, 15)
@@ -361,7 +353,7 @@ class Simulator:
             "vibration_mm_s": round(vibration_mm_s, 2),
 
             # HINTS (optional for backend to use):
-            "alloc_eff":            round(alloc_eff, 4),
+            "efficiency_factor":    round(st.efficiency_factor, 4),
             "allocated_kWh_hint":   round(allocated_kWh_hint, 4),
             # loss proxies (instantaneous kW; backend already converts to kWh/min)
             "loss_heat_kW":         round(loss_heat_kW, 3),
@@ -383,6 +375,7 @@ class Simulator:
                     doc = self._tick_one(st, ts)
                     if doc:
                         try:
+                            #print(json.dumps(doc))
                             self.send(doc)
                         except Exception as e:
                             print("[sim] send error:", e, file=sys.stderr)

@@ -237,7 +237,7 @@ function PadBalanceDrawer({ open, onClose, model }) {
         <button onClick={onClose} style={{ border:"1px solid #cbd5e1", background:"white", borderRadius:6, padding:"4px 8px" }}>✕</button>
       </div>
       <p style={{ marginTop:0, color:"#334155" }}>
-        Window: {model?.window || "15m"} · Δ = <b>{Number(model?.delta_pct ?? 0).toFixed(1)}%</b> · Status: <b>{model?.status}</b>
+        Window: {model?.window || "5m"} · Δ = <b>{Number(model?.delta_pct ?? 0).toFixed(1)}%</b> · Status: <b>{model?.status}</b>
       </p>
       <ul style={{ lineHeight:1.6, color:"#0f172a" }}>
         <li>Inlet power (avg): <b>{fmtPower(s.E_in_kW)}</b></li>
@@ -255,7 +255,8 @@ function PadBalanceDrawer({ open, onClose, model }) {
           const inKWh = (s.E_in_kWh ?? 0);
           const heat = (s.E_loss_heat_kWh ?? 0), vents = (s.E_loss_vents_kWh ?? 0), recy = (s.E_recycle_kWh ?? 0);
           const alloc = (s.E_lifted_kWh ?? 0);
-          const total = Math.max(inKWh, 1e-6);
+          const sumOfAllocations = alloc + recy + heat + vents;
+          const total = Math.max(inKWh, sumOfAllocations, 1e-6);
           const w = (x) => `${Math.max(1, Math.round((x/total)*100))}%`;
           return (
             <div style={{ border:"1px solid #e5e7eb", borderRadius:6, overflow:"hidden", height:16, display:"flex" }}>
@@ -692,7 +693,7 @@ React.useEffect(() => {
   async function pullPad() {
     try {
       if (!selectedPadKey) return;
-      const qs = new URLSearchParams({ padId: selectedPadKey, window: "15m" }).toString();
+      const qs = new URLSearchParams({ padId: selectedPadKey, window: "5m" }).toString();
       const res = await fetch(`/api/GetPadBalance?${qs}`);
       if (!res.ok) { if (!cancelled) setPadBalance(null); return; }
       const raw = await res.json();
@@ -725,7 +726,7 @@ React.useEffect(() => {
 
       const model = {
         padId: selectedPadKey,
-        window: raw.window ?? "15m",
+        window: raw.window ?? "5m",
         status: raw.status ?? srcSummary.status ?? "OK",
         summary,
         series
@@ -760,7 +761,7 @@ useEffect(() => {
     try {
       const entries = await Promise.all(
         pads.map(async padId => {
-          const qs = new URLSearchParams({ padId, window: "15m" }).toString();
+          const qs = new URLSearchParams({ padId, window: "5m" }).toString();
           if (!padId) return;
           const r = await fetch(`/api/GetPadBalance?${qs}`);
           if (!r.ok) return [padId, null];
@@ -840,7 +841,7 @@ useEffect(() => {
    * Poll Pad Balance every 45s.
    * - Utilise des chemins relatifs "/api/..." (OK en dev avec Vite proxy, OK en prod avec SWA).
    * - Respecte la casse du nom de la Function: "GetPadBalance" (G et P en maj).
-   * - window=15m => fenêtre de 15 minutes.
+   * - window=5m => fenêtre de 5 minutes.
    */
   useEffect(() => {
     let cancelled = false;
@@ -853,7 +854,7 @@ useEffect(() => {
         // Construis la query string. padId doit ressembler à "pad-3".
         const qs = new URLSearchParams({
           padId: `pad-${padId}`,
-          window: "15m"
+          window: "5m"
         });
 
         // IMPORTANT: chemin relatif pour éviter CORS en dev

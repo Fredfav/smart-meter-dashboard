@@ -432,11 +432,11 @@ export default function PmAlertPanel({
                   </span>
                 ))}
               </div>
-
-              {/* Pad balance chip + link */}
-              {renderPadBalanceChip()}
             </div>
           )}
+
+          {/* Pad balance chip is now outside the "Top signals" block */}
+          {(padHint || padBalance) && renderPadBalanceChip()}
 
           {/* Plan cards with inline results */}
           <PlanCards actions={meta?.proposed} assetId={meta?.assetId} execData={execData} />
