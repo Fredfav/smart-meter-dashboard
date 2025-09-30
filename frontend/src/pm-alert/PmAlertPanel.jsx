@@ -205,16 +205,41 @@ export default function PmAlertPanel({
     return { assetId, level, risk, tops, troubleshootUrl, windowMin, createdAt, title, proposed };
   }, [alert]);
 
-  async function approveAndExecute() {
+async function approveAndExecute() {
     if (!alert?._id) return;
     setBusy(true); setErr(null);
     try {
+      // --- START OF ADDITIONS ---
+      // 1. Target the correct backend function
+      const execUrl = `${base}/api/RecordExecutionImpact`;
+
+      // 2. Send the complete data payload the function needs
+      const bodyPayload = {
+        id: alert._id,
+        padId: padHint,
+        meterId: meta?.assetId,
+        action: "reduce_load", // Default action from plan
+        derate_pct: 0.25,
+        duration_min: 5,
+        e_in_kW_avg: padBalance?.summary?.E_in_kW,
+        agentRunId: alert?.agentRunId || null,
+        ticketId: execData?.ticketId || null,
+        context: {
+          alert_issue: meta?.title,
+          alert_level: meta?.level,
+          alert_risk: meta?.risk
+        }
+      };
+      // --- END OF ADDITIONS ---
+
       const res  = await fetch(execUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: alert._id })
+        // 3. Use the new payload
+        body: JSON.stringify(bodyPayload)
       });
 
+      // --- ALL CODE BELOW THIS LINE IS YOUR ORIGINAL, UNCHANGED LOGIC ---
       const text = await res.text();
       let body; try { body = JSON.parse(text); } catch { body = { raw: text, status: res.status }; }
       if (!res.ok) throw new Error(body?.error || `Execute failed (${res.status})`);
@@ -338,12 +363,13 @@ export default function PmAlertPanel({
   const hasPrev = safeIndex > 0;
   const hasNext = safeIndex + 1 < alerts.length;
 
-  const renderPadBalanceChip = () => {
-    // ← prefer alert padHint first
+const renderPadBalanceChip = () => {
+    // Prefer alert padHint first
     const pad = (padHint || padBalance?.padId || "").replace(/^pad[-\s]?/i, "").toUpperCase();
-    const s = padBalance?.summary || {};
-    const have = typeof s.delta_pct === "number";
-    const delta = have ? `${s.delta_pct.toFixed(1)}%` : "…";
+    
+    // ** THE FIX: Read delta_pct and status from the top level of padBalance **
+    const have = typeof padBalance?.delta_pct === "number";
+    const delta = have ? `${padBalance.delta_pct.toFixed(1)}%` : "…";
     const status = (padBalance?.status || "OK").toUpperCase();
     const icon = have ? (status === "OK" ? "🟢" : status === "WATCH" ? "🟠" : "🔴") : "⏳";
 

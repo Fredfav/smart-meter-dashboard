@@ -40,9 +40,10 @@ const PAD_BALANCE_API_URL = "/api/GetPadBalance"; // NEW
 
 // === Fabric workspace link ===
 const FABRIC_WORKSPACE_ID = "50f175c0-98c3-4f45-bc51-09f28b39ea04";
+const FABRIC_REPORT_ID="bcb889d8-0e5b-4f1d-acb6-e3927aa8642b";
 const openFabric = () =>
   window.open(
-    `https://app.fabric.microsoft.com/groups/${FABRIC_WORKSPACE_ID}/list`,
+    `https://app.fabric.microsoft.com/groups/${FABRIC_WORKSPACE_ID}/reports/${FABRIC_REPORT_ID}/ReportSection`,
     "_blank",
     "noopener,noreferrer"
   );

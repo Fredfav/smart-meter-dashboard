@@ -51,8 +51,8 @@ def utc_now() -> datetime:
 INTERVAL_SEC=5
 # baseline (keep values readable; ~20 kWh per 5s tick)
 DEFAULT_BASE_KW=15000
-# 2 events per 5 min / 5 meters = ((60/5)*2)/5 = 4.8
-SPIKE_RATE_PER_HR=4.8
+# 2 events per 6 min / 5 meters 
+SPIKE_RATE_PER_HR=2.0
 # Disable other faults to focus on spikes and gaps
 FAULT_RATE_PER_HR=0.01
 # An event of 30s needs to start every 30s. Rate per meter = (3600/30)/5 meters = 24
@@ -210,62 +210,67 @@ class Simulator:
     # Incidents ----------------------------------------------------------
     def _maybe_schedule(self, st: Meter, now_utc: datetime):
         st._ticks_since_event += 1
-        forced = st._ticks_since_event >= max(1, int(180 / max(1, INTERVAL_SEC)))
-
-        # --- Spike Logic with Cooldown ---
+        forced = st._ticks_since_event >= max(1, int(360 / max(1, INTERVAL_SEC)))
         can_schedule_spike = True
-        # Enforce a 150-second (2.5 minute) global cooldown between spikes
         if self.last_spike_time:
-            if (now_utc - self.last_spike_time).total_seconds() < 150:
+            if (now_utc - self.last_spike_time).total_seconds() < 360:
                 can_schedule_spike = False
-
         is_spike_active_elsewhere = any(
             s.fault and s.fault.kind == "spike" for s in self.states.values()
         )
-
-        # prefer spike, then cavitation, then gap
+        
+        # Spikes can be forced to ensure a demo event happens every 6 minutes.
         if st.fault is None and can_schedule_spike and not is_spike_active_elsewhere and (_rng.random() < P_SPIKE or forced):
             st.fault = new_fault("spike", now_utc)
-            self.last_spike_time = now_utc # <-- Track the time of this new spike
+            self.last_spike_time = now_utc
             st._ticks_since_event = 0
-        elif st.fault is None and (_rng.random() < P_FAULT or (forced and not is_spike_active_elsewhere)):
+        
+        # ** THE FIX: Cavitation is now only triggered by random chance, not forced. **
+        elif st.fault is None and (_rng.random() < P_FAULT):
             st.fault = new_fault("cavitation", now_utc)
             st._ticks_since_event = 0
-        elif st.gap_left <= 0 and (_rng.random() < P_GAP or (forced and not is_spike_active_elsewhere)):
+            
+        elif st.gap_left <= 0 and (_rng.random() < P_GAP):
             st.gap_left = _rng.randint(max(1, int(GAP_MIN*0.5)), max(1, int(GAP_MAX*0.75)))
             st._ticks_since_event = 0
 
-    def _apply_faults_and_gaps(self, st: Meter, ts: datetime, base_kwh: float) -> (float, bool, List[str]):
+    def _apply_faults_and_gaps(self, st: Meter, ts: datetime, base_kwh: float, derate: float) -> (float, float, bool, List[str]):
         if st.gap_left > 0:
             st.gap_left -= 1
-            return 0.0, True, ["missing:gap"]
+            return 0.0, 0.0, True, ["missing:gap"]
 
-        v = base_kwh
+        eff_kwh = base_kwh
         flags: List[str] = []
         f = st.fault
+
         if f is not None:
             if ts >= f.end_at:
                 st.fault = None
-                # Recovery will start on the next tick
+                # Efficiency will start recovering on the next tick
             else:
-                # --- NEW: Suppress efficiency factor during faults ---
                 if f.kind == "spike":
-                    v = float(f.kw["peak"])
+                    eff_kwh = float(f.kw["peak"])
                     flags.append("anomaly:spike")
-                    st.efficiency_factor = _rng.uniform(0.4, 0.6) # Severe inefficiency
-                else:
+                    st.efficiency_factor = _rng.uniform(0.4, 0.6)
+                else: # Cavitation
                     per = max(1.0, float(f.kw["period"]))
                     amp = max(0.0, min(1.0, float(f.kw["amplitude"])))
                     arg = (ts.timestamp() % per) / per * 2.0 * math.pi
-                    v = v * (1.0 + amp * math.sin(arg))
+                    eff_kwh = base_kwh * (1.0 + amp * math.sin(arg))
                     flags.append("anomaly:cavitation")
-                    st.efficiency_factor = _rng.uniform(0.8, 0.9) # Moderate inefficiency
+                    st.efficiency_factor = _rng.uniform(0.8, 0.9)
         else:
-            # --- NEW: Gradual recovery of efficiency factor ---
             if st.efficiency_factor < 1.0:
                 st.efficiency_factor = min(1.0, st.efficiency_factor + 0.05)
+        
+        eff_kwh = max(0.0, eff_kwh)
 
-        return max(0.0, v), False, flags
+        # ** THE FIX: Calculate the hint here based on the FINAL energy value **
+        normal_variance = 0.96 + _rng.uniform(-0.01, 0.01) - 0.04 * derate
+        # The hint represents the useful portion of the energy consumed.
+        allocated_kWh_hint = eff_kwh * st.efficiency_factor * normal_variance
+
+        return eff_kwh, allocated_kWh_hint, False, flags
 
     # One tick for a single meter ---------------------------------------
     def _tick_one(self, st: Meter, ts: datetime) -> Optional[Dict]:
@@ -284,7 +289,7 @@ class Simulator:
 
         # baseline energy this tick (kWh)
         base_kwh = (st.base_kw * load_factor * diurnal_factor(ts) * noise(0.03)) * (INTERVAL_SEC / 3600.0)
-        eff_kwh, is_gap, flags = self._apply_faults_and_gaps(st, ts, base_kwh)
+        eff_kwh, allocated_kWh_hint, is_gap, flags = self._apply_faults_and_gaps(st, ts, base_kwh, derate)
         if is_gap:
             return None
 
@@ -329,6 +334,7 @@ class Simulator:
         normal_variance = 0.96 + _rng.uniform(-0.01, 0.01) - 0.04*derate
         # The hint is what *should have been* allocated based on expected draw and current efficiency
         allocated_kWh_hint = base_kwh * st.efficiency_factor * normal_variance
+        allocated_kWh_hint = min(allocated_kWh_hint, eff_kwh)
 
         # flow, vibration (kept modest)
         flow_rate_m3h  = 120.0 + 0.04*power_kw + _rng.uniform(-15, 15)
