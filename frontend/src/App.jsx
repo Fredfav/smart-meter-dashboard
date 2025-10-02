@@ -224,6 +224,108 @@ const fmtPower = (v) => {
   return `${x.toFixed(0)} kW`;
 };
 
+function windowHours(win) {
+  if (!win) return null;
+  if (typeof win === "string") {
+    const m = win.match(/^(\d+)\s*m/i); if (m) return (+m[1]) / 60;
+    const h = win.match(/^(\d+)\s*h/i); if (h) return (+h[1]);
+  }
+  if (typeof win === "number") return win / 3600; // seconds → hours
+  return null;
+}
+function kwFromKWh(kwh, hours) {
+  const H = Number(hours || 0);
+  const E = Number(kwh || 0);
+  return H > 0 ? E / H : null;
+}
+function sanitizePadSummary(srcSummary, winLike) {
+  const hours =
+    windowHours(winLike) ??
+    windowHours(srcSummary?.window) ??
+    (typeof srcSummary?.window_seconds === "number"
+      ? srcSummary.window_seconds / 3600
+      : null);
+
+  // Energy terms (prefer provided energy for conservation math)
+  let inKWh    = Number(srcSummary.E_in_kWh    ?? 0);
+  let allocKWh = Number(srcSummary.E_lifted_kWh ?? 0);
+  let heatKWh  = Number(srcSummary.E_loss_heat_kWh  ?? 0);
+  let ventsKWh = Number(srcSummary.E_loss_vents_kWh ?? 0);
+
+  // Enforce energy conservation on the summary
+  const losses = heatKWh + ventsKWh;
+  if (allocKWh + losses > inKWh && inKWh > 0) {
+    const availForLoss = Math.max(0, inKWh - allocKWh);
+    if (losses > 0) {
+      const s = availForLoss / losses;
+      heatKWh  *= s;
+      ventsKWh *= s;
+    } else {
+      allocKWh = Math.min(allocKWh, inKWh);
+    }
+  }
+
+  // Derive kW from energy window when needed
+  const inKWRaw    = srcSummary.E_in_kW;
+  const allocKWRaw = srcSummary.E_lifted_kW;
+
+  let inKW    = inKWRaw    ?? (hours ? kwFromKWh(inKWh, hours)    : null);
+  let allocKW = allocKWRaw ?? (hours ? kwFromKWh(allocKWh, hours) : null);
+
+  // UI clamp: Allocated power cannot exceed Inlet power
+  if (inKW != null && allocKW != null && allocKW > inKW) {
+    allocKW = inKW;
+  }
+
+  // Recompute delta from energy if we can
+  const deltaPct = inKWh > 0 ? Math.abs(inKWh - allocKWh) / inKWh * 100 : (srcSummary.delta_pct ?? 0);
+
+  return {
+    ...srcSummary,
+    E_in_kWh: inKWh,
+    E_lifted_kWh: allocKWh,
+    E_loss_heat_kWh: heatKWh,
+    E_loss_vents_kWh: ventsKWh,
+    E_in_kW: inKW,
+    E_lifted_kW: allocKW,
+    delta_pct: deltaPct
+  };
+}
+function sanitizePadBucket(b, winLike) {
+  const hours =
+    windowHours(b?.window) ??
+    (typeof b?.bucket_seconds === "number" ? b.bucket_seconds / 3600 : null) ??
+    windowHours(winLike);
+
+  // Prefer kWh → derive kW; else trust provided kW
+  const inKWh    = b.E_in_kWh;
+  const allocKWh = b.E_alloc_kWh ?? b.E_lifted_kWh;
+
+  let inKW    = b.E_in_kW;
+  let allocKW = b.E_alloc_kW ?? b.allocated_kW ?? b.alloc_kW;
+
+  if ((inKW == null || allocKW == null) && hours) {
+    if (inKW == null && inKWh != null) inKW = kwFromKWh(inKWh, hours);
+    if (allocKW == null && allocKWh != null) allocKW = kwFromKWh(allocKWh, hours);
+  }
+
+  // Clamp allocated ≤ inlet at display time
+  if (inKW != null && allocKW != null && allocKW > inKW) allocKW = inKW;
+
+  // Delta from energy if available
+  const deltaPct =
+    inKWh > 0 && allocKWh != null
+      ? Math.abs(inKWh - allocKWh) / inKWh * 100
+      : (b.delta_pct ?? null);
+
+  return {
+    ts: b.ts || b.timestamp,
+    E_in_kW: inKW ?? null,
+    E_alloc_kW: allocKW ?? null,
+    delta_pct: deltaPct
+  };
+}
+
 function PadBalanceDrawer({ open, onClose, model }) {
   if (!open) return null;
   const s = model?.summary || {};
@@ -692,52 +794,60 @@ React.useEffect(() => {
   let cancelled = false;
 
   async function pullPad() {
-    try {
-      if (!selectedPadKey) return;
-      const qs = new URLSearchParams({ padId: selectedPadKey, window: "5m" }).toString();
-      const res = await fetch(`/api/GetPadBalance?${qs}`);
-      if (!res.ok) { if (!cancelled) setPadBalance(null); return; }
-      const raw = await res.json();
+  try {
+    if (!selectedPadKey) return;
 
-      const srcSummary = raw.summary ?? raw;
-      const summary = {
-        E_in_kW:          srcSummary.E_in_kW ?? srcSummary.inlet_kW ?? srcSummary.avg_in_kW ?? null,
-        E_lifted_kW:      srcSummary.E_lifted_kW ?? srcSummary.allocated_kW ?? srcSummary.alloc_kW ?? null,
-        E_loss_heat_kW:   srcSummary.E_loss_heat_kW ?? srcSummary.loss_heat_kW ?? srcSummary.heat_kW ?? null,
-        E_loss_vents_kW:  srcSummary.E_loss_vents_kW ?? srcSummary.loss_vents_kW ?? srcSummary.vents_kW ?? null,
-        E_residual_kW:    srcSummary.E_residual_kW ?? srcSummary.residual_kW ?? null,
-        E_in_kWh:         srcSummary.E_in_kWh ?? null,
-        E_lifted_kWh:     srcSummary.E_lifted_kWh ?? null,
-        E_loss_heat_kWh:  srcSummary.E_loss_heat_kWh ?? null,
-        E_loss_vents_kWh: srcSummary.E_loss_vents_kWh ?? null,
-        E_recycle_kWh:    srcSummary.E_recycle_kWh ?? null,
-        delta_pct:        srcSummary.delta_pct ?? 0
-      };
+    // ask backend for 10 buckets
+    const qs = new URLSearchParams({
+      padId: selectedPadKey,
+      window: "5m",
+      buckets: "10",
+    }).toString();
 
-      const rawSeries = raw.series ?? raw.buckets ?? [];
-      const series = Array.isArray(rawSeries)
-        ? rawSeries.map(b => ({
-            ts: b.ts || b.timestamp,
-            E_in_kW:   b.E_in_kW ?? b.inlet_kW ?? null,
-            E_alloc_kW: b.E_alloc_kW ?? b.allocated_kW ?? b.alloc_kW ?? null,
-            delta_pct: b.delta_pct ?? null
-          }))
-          .filter(b => b.ts)
-        : [];
+    const res = await fetch(`/api/GetPadBalance?${qs}`);
+    if (!res.ok) { if (!cancelled) setPadBalance(null); return; }
+    const raw = await res.json();
 
-      const model = {
-        padId: selectedPadKey,
-        window: raw.window ?? "5m",
-        status: raw.status ?? srcSummary.status ?? "OK",
-        summary,
-        series
-      };
+    // summary (keep your current mapping)
+    const srcSummary = raw.summary ?? raw;
+    const summary = {
+      E_in_kW:          srcSummary.E_in_kW ?? srcSummary.inlet_kW ?? srcSummary.avg_in_kW ?? null,
+      E_lifted_kW:      srcSummary.E_lifted_kW ?? srcSummary.allocated_kW ?? srcSummary.alloc_kW ?? null,
+      E_loss_heat_kW:   srcSummary.E_loss_heat_kW ?? srcSummary.loss_heat_kW ?? srcSummary.heat_kW ?? null,
+      E_loss_vents_kW:  srcSummary.E_loss_vents_kW ?? srcSummary.loss_vents_kW ?? srcSummary.vents_kW ?? null,
+      E_residual_kW:    srcSummary.E_residual_kW ?? srcSummary.residual_kW ?? null,
+      E_in_kWh:         srcSummary.E_in_kWh ?? null,
+      E_lifted_kWh:     srcSummary.E_lifted_kWh ?? null,
+      E_loss_heat_kWh:  srcSummary.E_loss_heat_kWh ?? null,
+      E_loss_vents_kWh: srcSummary.E_loss_vents_kWh ?? null,
+      E_recycle_kWh:    srcSummary.E_recycle_kWh ?? null,
+      delta_pct:        srcSummary.delta_pct ?? 0,
+    };
 
-      if (!cancelled) setPadBalance(model);
-    } catch (e) {
-      if (!cancelled) setPadBalance(null);
-    }
+    // buckets/series (we’ll render the last 10 rows in the table)
+    const rawSeries = raw.series ?? raw.buckets ?? [];
+    const series = Array.isArray(rawSeries)
+      ? rawSeries.map(b => ({
+          ts: b.ts || b.timestamp,
+          E_in_kW:    b.E_in_kW ?? b.inlet_kW ?? null,
+          E_alloc_kW: b.E_alloc_kW ?? b.allocated_kW ?? b.alloc_kW ?? null,
+          delta_pct:  b.delta_pct ?? null,
+        })).filter(b => b.ts)
+      : [];
+
+    const model = {
+      padId: selectedPadKey,
+      window: raw.window ?? "5m",
+      status: raw.status ?? srcSummary.status ?? "OK",
+      summary,
+      series,
+    };
+
+    if (!cancelled) setPadBalance(model);
+  } catch (e) {
+    if (!cancelled) setPadBalance(null);
   }
+}
 
   pullPad();
   const id = window.setInterval(pullPad, 45000);
@@ -759,24 +869,25 @@ useEffect(() => {
 useEffect(() => {
   let stop = false;
   async function pullAll() {
-    try {
-      const entries = await Promise.all(
-        pads.map(async padId => {
-          const qs = new URLSearchParams({ padId, window: "5m" }).toString();
-          if (!padId) return;
-          const r = await fetch(`/api/GetPadBalance?${qs}`);
-          if (!r.ok) return [padId, null];
-          const b = await r.json();
-          return [padId, { padId, ...b }];
-        })
-      );
-      if (!stop) {
-        const map = {};
-        for (const [padId, bal] of entries) map[padId] = bal;
-        setPadBalancesMap(map);
-      }
-    } catch {}
-  }
+  try {
+    const entries = await Promise.all(
+      pads.map(async padId => {
+        // ask backend for 10 buckets per pad
+        const qs = new URLSearchParams({ padId, window: "5m", buckets: "10" }).toString();
+        if (!padId) return;
+        const r = await fetch(`/api/GetPadBalance?${qs}`);
+        if (!r.ok) return [padId, null];
+        const b = await r.json();
+        return [padId, { padId, ...b }];
+      })
+    );
+    if (!stop) {
+      const map = {};
+      for (const [padId, bal] of entries) map[padId] = bal;
+      setPadBalancesMap(map);
+    }
+  } catch {}
+}
   if (pads.length) {
     pullAll();
     const id = window.setInterval(pullAll, 60000);
@@ -1235,7 +1346,7 @@ const fleetSummary = (() => {
           <PadBalanceDrawer
             open={padDrawerOpen}
             onClose={() => setPadDrawerOpen(false)}
-            model={padBalancesMap[selectedPadKey]}
+            model={padBalance || padBalancesMap[selectedPadKey]}
           />
         </>
       )}

@@ -18,7 +18,7 @@ import math
 import time
 import random
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Tuple, Optional
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -129,7 +129,7 @@ class Meter:
     __slots__ = (
         "meterId","assetType","padId","base_kw","load_factor",
         "fault","gap_left","derate_value","derate_until","delta_bump_until",
-        "efficiency_factor", "_ticks_since_event"
+        "efficiency_factor","_ticks_since_event"
     )
     def __init__(self, cfg: Dict):
         self.meterId     = cfg["meterId"]
@@ -137,15 +137,19 @@ class Meter:
         self.padId       = cfg.get("padId","pad-1")
         self.base_kw     = float(cfg.get("base_kw", DEFAULT_BASE_KW))
         self.load_factor = 1.0
+
         self.fault: Optional[Fault] = None
-        self.gap_left    = 0
+        self.gap_left = 0
+
         # C2D reduce_load → 5 min derate + 2 min Δ bump window
-        self.derate_value   = 0.0
-        self.derate_until   = None
+        self.derate_value     = 0.0
+        self.derate_until     = None
         self.delta_bump_until = None
-        # --- NEW: Dynamic efficiency factor for delta simulation ---
+
+        # Dynamic efficiency factor
         self.efficiency_factor = 1.0
-        # demo pacing: ensure something happens roughly once a minute
+
+        # pacing (optional)
         self._ticks_since_event = 0
 
 # -----------------------------------------------------------------------------
@@ -156,7 +160,25 @@ class Simulator:
         self.states: Dict[str, Meter] = {m["meterId"]: Meter(m) for m in meters}
         self.meters = meters
         self.client = None
+
+        # spike cooldown tracker
         self.last_spike_time: Optional[datetime] = None
+
+        # tick length (fallback if INTERVAL_SEC isn’t defined in this module)
+        self.interval_sec = globals().get("INTERVAL_SEC", 5)
+
+        # ---- rolling 6-minute budgets (random, not scripted) ----
+        self.budget_window_sec = 360
+        self.spike_budget_per_window = 2
+        self.hole_budget_per_window  = 1
+        self.gap_duration_sec = 20  # 20s hole
+
+        # window state
+        self._budget_start = None
+        self._budget_spike_count = 0
+        self._budget_hole_count  = 0
+        self._budget_spike_pads  = set()  # ensure spikes hit distinct meters
+        self._budget_hole_pad    = None   # ensure hole targets one meter
 
     # IoT Hub ------------------------------------------------------------
     def connect(self):
@@ -208,69 +230,144 @@ class Simulator:
         print(f"[c2d] reduce_load meter={mid} derate={v:.2f} until {st.derate_until.isoformat()}", flush=True)
 
     # Incidents ----------------------------------------------------------
-    def _maybe_schedule(self, st: Meter, now_utc: datetime):
-        st._ticks_since_event += 1
-        forced = st._ticks_since_event >= max(1, int(360 / max(1, INTERVAL_SEC)))
-        can_schedule_spike = True
-        if self.last_spike_time:
-            if (now_utc - self.last_spike_time).total_seconds() < 360:
-                can_schedule_spike = False
-        is_spike_active_elsewhere = any(
-            s.fault and s.fault.kind == "spike" for s in self.states.values()
-        )
-        
-        # Spikes can be forced to ensure a demo event happens every 6 minutes.
-        if st.fault is None and can_schedule_spike and not is_spike_active_elsewhere and (_rng.random() < P_SPIKE or forced):
-            st.fault = new_fault("spike", now_utc)
-            self.last_spike_time = now_utc
-            st._ticks_since_event = 0
-        
-        # ** THE FIX: Cavitation is now only triggered by random chance, not forced. **
-        elif st.fault is None and (_rng.random() < P_FAULT):
-            st.fault = new_fault("cavitation", now_utc)
-            st._ticks_since_event = 0
-            
-        elif st.gap_left <= 0 and (_rng.random() < P_GAP):
-            st.gap_left = _rng.randint(max(1, int(GAP_MIN*0.5)), max(1, int(GAP_MAX*0.75)))
-            st._ticks_since_event = 0
+    def _maybe_schedule(self, st: Meter, ts: datetime) -> None:
+        """Random scheduling with rolling 6-minute caps:
+        - ≤2 spikes/window on distinct meters
+        - ≤1 gap (20s)/window on a meter that did NOT spike
+        - cavitation remains random-chance-only (low rate)
+        """
+        if getattr(st, "gap_left", 0) > 0:
+            return
+        if st.fault is not None and ts < st.fault.end_at:
+            return
 
-    def _apply_faults_and_gaps(self, st: Meter, ts: datetime, base_kwh: float, derate: float) -> (float, float, bool, List[str]):
-        if st.gap_left > 0:
+        # roll/reset window
+        if self._budget_start is None or (ts - self._budget_start).total_seconds() >= self.budget_window_sec:
+            self._budget_start = ts
+            self._budget_spike_count = 0
+            self._budget_hole_count  = 0
+            self._budget_spike_pads  = set()
+            self._budget_hole_pad    = None
+
+        spike_prob = getattr(self, "spike_prob", 0.002)
+        cavit_prob = getattr(self, "cavitation_prob", 0.0008)
+        last_spike_ok = (
+            self.last_spike_time is None or
+            (ts - self.last_spike_time).total_seconds() >= 360
+        )
+
+        # ---- spike (random, capped, distinct meters)
+        if (self._budget_spike_count < self.spike_budget_per_window
+            and last_spike_ok
+            and st.padId not in self._budget_spike_pads
+            and _rng.random() < spike_prob):
+            peak_kwh = _rng.uniform(8.0, 14.0)
+            dur_sec  = _rng.randint(20, 60)
+            st.fault = Fault(kind="spike", end_at=ts + timedelta(seconds=dur_sec), kw={"peak": peak_kwh})
+            self.last_spike_time = ts
+            self._budget_spike_count += 1
+            self._budget_spike_pads.add(st.padId)
+            return
+
+        # ---- gap (random, capped, not on spiked meter)
+        if (self._budget_hole_count < self.hole_budget_per_window
+            and st.padId not in self._budget_spike_pads
+            and self._budget_hole_pad is None
+            and _rng.random() < 0.0015):
+            tick_sec = getattr(self, "interval_sec", globals().get("INTERVAL_SEC", 5)) or 5
+            ticks = max(1, int(round(self.gap_duration_sec / tick_sec)))
+            st.gap_left = ticks
+            self._budget_hole_count += 1
+            self._budget_hole_pad = st.padId
+            return
+
+        # ---- cavitation (random chance only)
+        if _rng.random() < cavit_prob:
+            period_s  = _rng.uniform(30.0, 60.0)
+            amplitude = _rng.uniform(0.35, 0.45)
+            dur_sec   = _rng.randint(120, 240)
+            st.fault  = Fault(kind="cavitation",
+                            end_at=ts + timedelta(seconds=dur_sec),
+                            kw={"period": period_s, "amplitude": amplitude})
+            return
+
+    def _apply_faults_and_gaps(
+    self, st: Meter, ts: datetime, base_kwh: float, derate: float
+    ) -> Tuple[float, float, bool, List[str]]:
+        """
+        Core energy path:
+        - eff_kwh: final inlet energy for this tick (post-fault effects)
+        - st.efficiency_factor: dynamic, driven by fault kind
+        - allocated_kWh_hint rule:
+            * spike  -> base_kwh * eff_factor * variance
+            * else   -> eff_kwh * eff_factor * variance
+        Also sets a short-lived delta_bump window during active faults
+        to inflate temperatures/pressures in _tick_one() (loss proxies).
+        """
+        # 1) artificial missing data gap
+        if getattr(st, "gap_left", 0) > 0:
             st.gap_left -= 1
             return 0.0, 0.0, True, ["missing:gap"]
 
-        eff_kwh = base_kwh
         flags: List[str] = []
         f = st.fault
 
-        if f is not None:
-            if ts >= f.end_at:
-                st.fault = None
-                # Efficiency will start recovering on the next tick
-            else:
-                if f.kind == "spike":
-                    eff_kwh = float(f.kw["peak"])
-                    flags.append("anomaly:spike")
-                    st.efficiency_factor = _rng.uniform(0.4, 0.6)
-                else: # Cavitation
-                    per = max(1.0, float(f.kw["period"]))
-                    amp = max(0.0, min(1.0, float(f.kw["amplitude"])))
-                    arg = (ts.timestamp() % per) / per * 2.0 * math.pi
-                    eff_kwh = base_kwh * (1.0 + amp * math.sin(arg))
-                    flags.append("anomaly:cavitation")
-                    st.efficiency_factor = _rng.uniform(0.8, 0.9)
+        # Start with baseline inlet energy
+        eff_kwh = base_kwh
+
+        # Clear finished faults
+        if f is not None and ts >= f.end_at:
+            st.fault = None
+            f = None
+
+        if f is None:
+            # No active fault: high efficiency, gentle recovery to ~0.99
+            target = _rng.uniform(0.98, 0.99)
+            st.efficiency_factor = min(target, max(st.efficiency_factor, target - 0.01))
         else:
-            if st.efficiency_factor < 1.0:
-                st.efficiency_factor = min(1.0, st.efficiency_factor + 0.05)
-        
+            # Active fault drives inlet shape and efficiency
+            kind = getattr(f, "kind", "")
+            if kind == "spike":
+                # Huge fixed inlet draw
+                eff_kwh = float(f.kw.get("peak", max(0.0, base_kwh) * 30.0))
+                flags.append("anomaly:spike")
+                # Very low efficiency under spike
+                st.efficiency_factor = _rng.uniform(0.05, 0.15)
+                # Amplify loss proxies for ~2 minutes
+                st.delta_bump_until = max(
+                    getattr(st, "delta_bump_until", ts), ts + timedelta(seconds=120)
+                )
+            else:
+                # Cavitation: oscillatory inlet
+                per = max(1.0, float(f.kw.get("period", 45.0)))
+                amp = max(0.0, min(1.0, float(f.kw.get("amplitude", 0.40))))
+                arg = (ts.timestamp() % per) / per * 2.0 * math.pi
+                eff_kwh = base_kwh * (1.0 + amp * math.sin(arg))
+                flags.append("anomaly:cavitation")
+                # Moderate efficiency under cavitation
+                st.efficiency_factor = _rng.uniform(0.80, 0.90)
+                # Amplify loss proxies for ~2 minutes
+                st.delta_bump_until = max(
+                    getattr(st, "delta_bump_until", ts), ts + timedelta(seconds=120)
+                )
+
+        # inlet cannot be negative
         eff_kwh = max(0.0, eff_kwh)
 
-        # ** THE FIX: Calculate the hint here based on the FINAL energy value **
+        # Normal randomness + derate effect
         normal_variance = 0.96 + _rng.uniform(-0.01, 0.01) - 0.04 * derate
-        # The hint represents the useful portion of the energy consumed.
-        allocated_kWh_hint = eff_kwh * st.efficiency_factor * normal_variance
+
+        # Allocation rule
+        if f is not None and getattr(f, "kind", "") == "spike":
+            allocated_kWh_hint = base_kwh * st.efficiency_factor * normal_variance
+        else:
+            allocated_kWh_hint = eff_kwh * st.efficiency_factor * normal_variance
+
+        # Defensive clamp: allocation in [0, eff_kwh]
+        allocated_kWh_hint = min(max(0.0, allocated_kWh_hint), eff_kwh)
 
         return eff_kwh, allocated_kWh_hint, False, flags
+
 
     # One tick for a single meter ---------------------------------------
     def _tick_one(self, st: Meter, ts: datetime) -> Optional[Dict]:
@@ -288,10 +385,19 @@ class Simulator:
         load_factor = (1.0 - derate) * st.load_factor
 
         # baseline energy this tick (kWh)
-        base_kwh = (st.base_kw * load_factor * diurnal_factor(ts) * noise(0.03)) * (INTERVAL_SEC / 3600.0)
-        eff_kwh, allocated_kWh_hint, is_gap, flags = self._apply_faults_and_gaps(st, ts, base_kwh, derate)
+        base_kwh = (
+            st.base_kw * load_factor * diurnal_factor(ts) * noise(0.03)
+        ) * (INTERVAL_SEC / 3600.0)
+
+        # Apply faults/gaps → authoritative eff_kwh + allocated_kWh_hint
+        eff_kwh, allocated_kWh_hint, is_gap, flags = self._apply_faults_and_gaps(
+            st, ts, base_kwh, derate
+        )
         if is_gap:
             return None
+
+        # === CLAMP: allocation cannot exceed inlet and cannot be negative ===
+        allocated_kWh_hint = max(0.0, min(allocated_kWh_hint, eff_kwh))
 
         # --- metrics/proxies ---
         # instantaneous kW
@@ -321,7 +427,7 @@ class Simulator:
             d -= 0.18
             s += 0.06
 
-        # clamp
+        # clamp pressures
         d = clamp(d, 0.5, 20.0)
         s = clamp(s, 0.1, 10.0)
 
@@ -329,12 +435,38 @@ class Simulator:
         loss_heat_kW  = max(0.0, 0.08 * (motor_temp_c - inlet_temp_c))
         loss_vents_kW = 0.12 * max(0.0, d - s)
 
-        # --- allocation hint (now based on dynamic efficiency factor) ---
-        # Normal variance is still applied for realism
-        normal_variance = 0.96 + _rng.uniform(-0.01, 0.01) - 0.04*derate
-        # The hint is what *should have been* allocated based on expected draw and current efficiency
-        allocated_kWh_hint = base_kwh * st.efficiency_factor * normal_variance
-        allocated_kWh_hint = min(allocated_kWh_hint, eff_kwh)
+        # Optional amplification during faults
+        if flags:
+            if "anomaly:spike" in flags:
+                loss_heat_kW *= 1.6
+                loss_vents_kW *= 1.6
+            elif "anomaly:cavitation" in flags:
+                loss_heat_kW *= 1.3
+                loss_vents_kW *= 1.3
+
+        # ==== ENERGY CONSERVATION OVER THE TICK ====
+        # Convert loss kW → kWh for this tick
+        tick_h = INTERVAL_SEC / 3600.0
+        allocated_kW = allocated_kWh_hint / tick_h  # normalized to instantaneous-equivalent
+        loss_heat_kWh  = loss_heat_kW  * tick_h
+        loss_vents_kWh = loss_vents_kW * tick_h
+
+        # Total outgoing (allocation + losses) must not exceed inlet
+        total_out_kWh = allocated_kWh_hint + loss_heat_kWh + loss_vents_kWh
+        if total_out_kWh > eff_kwh:
+            # Keep allocation as clamped; scale losses proportionally to fit remainder
+            available_for_losses = max(0.0, eff_kwh - allocated_kWh_hint)
+            losses_kWh = loss_heat_kWh + loss_vents_kWh
+            if losses_kWh > 0.0:
+                scale = available_for_losses / losses_kWh
+                loss_heat_kWh  *= scale
+                loss_vents_kWh *= scale
+                # convert back to kW for output consistency
+                loss_heat_kW  = loss_heat_kWh  / tick_h
+                loss_vents_kW = loss_vents_kWh / tick_h
+            else:
+                # No losses to scale; nothing to do
+                pass
 
         # flow, vibration (kept modest)
         flow_rate_m3h  = 120.0 + 0.04*power_kw + _rng.uniform(-15, 15)
@@ -358,16 +490,23 @@ class Simulator:
             "flow_rate_m3h":  round(flow_rate_m3h, 1),
             "vibration_mm_s": round(vibration_mm_s, 2),
 
-            # HINTS (optional for backend to use):
-            "efficiency_factor":    round(st.efficiency_factor, 4),
-            "allocated_kWh_hint":   round(allocated_kWh_hint, 4),
-            # loss proxies (instantaneous kW; backend already converts to kWh/min)
-            "loss_heat_kW":         round(loss_heat_kW, 3),
-            "loss_vents_kW":        round(loss_vents_kW, 3),
+            # HINTS
+            "efficiency_factor":  round(st.efficiency_factor, 4),
+            "allocated_kWh_hint": round(allocated_kWh_hint, 4),
+
+            # loss proxies (instantaneous kW; backend converts to kWh/min)
+            # already rescaled to honor energy conservation
+            "loss_heat_kW":  round(loss_heat_kW, 3),
+            "loss_vents_kW": round(loss_vents_kW, 3),
+
+            "allocated_kW": round(allocated_kW, 3),
         }
         if flags:
             payload["quality"] = {"flags": flags}
         return payload
+
+
+
 
     # main loop ---------------------------------------------------------
     def run(self):

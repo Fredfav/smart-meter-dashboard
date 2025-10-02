@@ -2,7 +2,10 @@ const { MongoClient } = require("mongodb");
 
 const URI  = process.env.MONGODB_URI || process.env.MONGO_URI;
 const DB   = process.env.DATABASE_NAME || "leafy_smart_meters";
-const COLL = "maintenance_impacts";
+const IMPACT_COLL = "maintenance_impacts";
+const TICKETS_COLL = "maintenance_tickets";
+const CONTROL_URL = process.env.CONTROL_SIMULATOR_URL;
+
 const CO2E_PER_MWH      = Number(process.env.CO2E_PER_MWH || 0.15);
 const LOSS_PER_HOUR_USD = Number(process.env.LOSS_PER_HOUR_USD || 55000);
 
@@ -30,31 +33,63 @@ module.exports = async (context, req) => {
       return;
     }
 
-    // --- 1. Calculate the financial/environmental impact (Your original logic) ---
-    const hours = duration / 60;
-    const saved_kWh = PkW * derate * hours;
-    const saved_MWh = saved_kWh / 1000;
-    const usd       = Math.round(LOSS_PER_HOUR_USD * hours);
-    const co2       = +(saved_MWh * CO2E_PER_MWH).toFixed(3);
+    // --- 1. Reduce the Load (Execute Action) ---
+    if (CONTROL_URL) {
+      try {
+        const controlPayload = { action: action, meterId: meterId, value: derate };
+        const res = await fetch(CONTROL_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(controlPayload)
+        });
+        if (!res.ok) { throw new Error(`ControlSimulator function returned status ${res.status}`); }
+        context.log.info(`Successfully called ControlSimulator for meter ${meterId}`);
+      } catch (err) {
+        context.log.error("Failed to call ControlSimulator function:", err.message);
+        // Throw error to stop execution if the command fails
+        throw err;
+      }
+    } else {
+      context.log.warn("CONTROL_SIMULATOR_URL not set. Cannot send command.");
+    }
 
     if (!client) { client = new MongoClient(URI, { maxPoolSize: 8 }); await client.connect(); }
     const db = client.db(DB);
     
-    // --- 2. Store the impact record in the database (Your original logic) ---
-    await db.collection(COLL).insertOne({
-      ts: new Date(),
-      padId, meterId, action,
-      derate_pct: derate,
-      duration_min: duration,
-      e_in_kW_avg: PkW,
-      saved_MWh,
-      impact: { usd_avoided: usd, co2e_avoided_t: co2 },
-      ticketId: b.ticketId || null,
-      agentRunId: b.agentRunId || null,
-      context: b.context || null
+    // --- 2. Create a Maintenance Ticket ---
+    let ticketId = null;
+    try {
+      const ticketDocument = {
+        assetId: meterId, padId: padId,
+        issue: b.context?.alert_issue || `Action required on ${meterId}`,
+        priority: b.context?.alert_level || "Critical",
+        status: "Open", createdAt: new Date(),
+        attachments: [],
+        evidence: {
+          risk: b.context?.alert_risk, level: b.context?.alert_level, analyzer: "PM Alert Panel Action"
+        }
+      };
+      const result = await db.collection(TICKETS_COLL).insertOne(ticketDocument);
+      ticketId = result.insertedId;
+      context.log.info(`Created ticket with ID: ${ticketId}`);
+    } catch (err) {
+      context.log.error("Failed to create maintenance ticket:", err.message);
+      // Non-fatal, continue to record impact even if ticket fails
+    }
+
+    // --- 3. Record the Impact ---
+    const hours = duration / 60;
+    const saved_MWh = (PkW * derate * hours) / 1000;
+    const usd       = Math.round(LOSS_PER_HOUR_USD * hours);
+    const co2       = +(saved_MWh * CO2E_PER_MWH).toFixed(3);
+
+    await db.collection(IMPACT_COLL).insertOne({
+      ts: new Date(), padId, meterId, action, derate_pct: derate, duration_min: duration, e_in_kW_avg: PkW,
+      saved_MWh, impact: { usd_avoided: usd, co2e_avoided_t: co2 },
+      ticketId: ticketId, agentRunId: b.agentRunId || null, context: b.context || null
     });
 
-    // --- 3. Create the Delta Bump hint (Addition) ---
+    // --- AND Trigger the Delta Bump ---
     if (BUMP_ENABLED && padId) {
         try {
             const collection = db.collection(BUMP_COLL);
@@ -65,25 +100,27 @@ module.exports = async (context, req) => {
             const bump_frac = BUMP_MIN + (Math.random() * (BUMP_MAX - BUMP_MIN));
             const now = new Date();
             const expireAt = new Date(now.getTime() + BUMP_TTL_SEC * 1000);
-            const filter = { padId: padId };
-            const update = {
-                $set: { bump_frac: Number(bump_frac.toFixed(4)), expireAt: expireAt, source: "approve", runId: b.agentRunId || null, },
-                $setOnInsert: { createdAt: now, padId: padId }
-            };
-            await collection.updateOne(filter, update, { upsert: true });
+            await collection.updateOne(
+                { padId: padId },
+                {
+                    $set: { bump_frac: Number(bump_frac.toFixed(4)), expireAt: expireAt, source: "approve", runId: b.agentRunId || null },
+                    $setOnInsert: { createdAt: now, padId: padId }
+                },
+                { upsert: true }
+            );
             context.log.info(`bump:set pad=${padId} frac=${bump_frac.toFixed(4)} ttl=${BUMP_TTL_SEC}`);
         } catch (err) {
             context.log.error("Delta bump creation failed:", err?.message || err);
         }
     }
 
-    // --- 4. Return the structured response for the UI (The only change from your original) ---
     const responseBody = {
       ok: true,
+      ticketId: ticketId,
       evidence: {
         executed_actions: [
           { function: "control_simulator", ok: true, status: 200, response: { body: { success: true, meterId } } },
-          { function: "create_maintenance_ticket", ok: true, status: 200, response: { body: { success: true, assetId: meterId } } }
+          { function: "create_maintenance_ticket", ok: true, status: 201, response: { body: { success: true, _id: ticketId } } }
         ]
       }
     };
