@@ -18,6 +18,8 @@ import PmAlertPanel from "./pm-alert/PmAlertPanel";
 import { usePmAlertFeed } from "./pm-alert/usePmAlertFeed";
 import ErrorBoundary from "./pm-alert/ErrorBoundary";
 
+import MaintenanceTicketsPanel from "./components/MaintenanceTicketsPanel";
+
 import { API_BASE, getJson } from './api'
 
 ChartJS.register(
@@ -712,6 +714,111 @@ function App() {
   const [padBalance, setPadBalance] = useState(null);
   const [padDrawerOpen, setPadDrawerOpen] = useState(false);
   const [selectedPadKey, setSelectedPadKey] = useState(null);
+
+  // --- Endpoints used by the inline details (no layout change) ---
+  const API_GetMaintenanceTicket     = "/api/GetMaintenanceTicket";
+  const API_UpdateMaintenanceTicket  = "/api/UpdateMaintenanceTicket";
+
+  // --- Inline-details state/cache ---
+  const [expandedTicketKey, setExpandedTicketKey] = useState(null); // ticket_id or _id
+  const [fullTicketCacheByKey, setFullTicketCacheByKey] = useState({}); // key -> full doc
+  const [isUpdatingActionState, setIsUpdatingActionState] = useState(false);
+
+  // --- Helper: stable key for a ticket row (prefer human ticket_id) ---
+  const ticketKey = (t) => t?.ticket_id || t?._id || t?.assetId || `${t.assetId}-${t.createdAt}`;
+
+  // --- Badge helpers (pure functions, no side effects) ---
+  const formatPercentFromUnit = (n) => `${Math.round(Number(n || 0) * 100)} %`;
+
+  const factorToReadable = (topFactor) => {
+    if (!topFactor) return null;
+    const name = String(topFactor.name || "");
+    const value = Number(topFactor.value || 0);
+    if (name === "24h_consumption_spike") return `+${Math.round(value * 100)} % / 24h`;
+    if (name === "evening_peak_persistency") return `evening peak ×${(1 + value).toFixed(2)}`;
+    if (name === "thermal_load_index") return `thermal ${value.toFixed(2)}`;
+    return `${name}=${value}`;
+  };
+
+  const badgeColorsForLevel = (level) => {
+    const s = String(level || "").toLowerCase();
+    if (s === "critical" || s === "high")   return { bg:"#fee2e2", fg:"#991b1b", bd:"#fecaca" };
+    if (s === "medium")                     return { bg:"#fef3c7", fg:"#a16207", bd:"#fde68a" };
+    if (s === "low")                        return { bg:"#d1fae5", fg:"#065f46", bd:"#a7f3d0" };
+    return { bg:"#e2e8f0", fg:"#334155", bd:"#cbd5e1" };
+  };
+
+  // Build compact badge text from LIST fields (works with view=min)
+  const buildBadgeFromListItem = (ticketMin) => {
+    const level   = ticketMin?.risk?.level || ticketMin?.priority;
+    const score   = ticketMin?.risk?.score != null ? formatPercentFromUnit(ticketMin.risk.score) : null;
+    const topFact = Array.isArray(ticketMin?.risk?.top_factors) ? ticketMin.risk.top_factors[0] : null;
+    const factor  = factorToReadable(topFact);
+    const summary = String(ticketMin?.explanation?.summary || "");
+    const cause   = (summary.match(/(overload|drift|anomaly)/i) || [])[1] || "Alert";
+    const peakFromSummary = (summary.match(/peak\s(\d{2}:\d{2}–\d{2}:\d{2})/i) || [])[1] || null;
+    const parts = [score, cause, factor, peakFromSummary].filter(Boolean);
+    return { text: parts.join(" • "), level };
+  };
+
+  // --- Toggle: open/close a row and fetch the full ticket on demand ---
+  async function onToggleTicketRow(ticketMin) {
+    const key = ticketKey(ticketMin);
+    if (!key) return;
+
+    if (expandedTicketKey === key) {
+      setExpandedTicketKey(null); // collapse
+      return;
+    }
+
+    setExpandedTicketKey(key);    // expand
+    if (!fullTicketCacheByKey[key]) {
+      try {
+        const isObjectId = /^[0-9a-fA-F]{24}$/.test(key);
+        const queryString = isObjectId ? `id=${key}` : `ticket_id=${encodeURIComponent(key)}`;
+        const response_GetMaintenanceTicket =
+          await fetch(`${API_GetMaintenanceTicket}?${queryString}&view=full`);
+        if (!response_GetMaintenanceTicket.ok) {
+          const errorText = await response_GetMaintenanceTicket.text();
+          throw new Error(errorText || "Failed to fetch ticket.");
+        }
+        const ticketFullDocument = await response_GetMaintenanceTicket.json();
+        setFullTicketCacheByKey((prev) => ({ ...prev, [key]: ticketFullDocument }));
+      } catch (errorFetchOne) {
+        console.error("GetMaintenanceTicket failed:", errorFetchOne);
+      }
+    }
+  }
+
+  // --- Plan / Done action on one recommended action item ---
+  async function onUpdateRecommendedAction(ticketKeyValue, actionIndex, nextState) {
+    if (!ticketKeyValue) return;
+    setIsUpdatingActionState(true);
+    try {
+      const requestBody_Update = {
+        ticket_id: ticketKeyValue,
+        action_update: { action_index: actionIndex, state: nextState },
+        actor: "demo-ui"
+      };
+      const response_UpdateMaintenanceTicket = await fetch("/api/UpdateMaintenanceTicket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody_Update)
+      });
+      if (!response_UpdateMaintenanceTicket.ok) {
+        const errorText = await response_UpdateMaintenanceTicket.text();
+        throw new Error(errorText || "Update failed.");
+      }
+      const updatePayload = await response_UpdateMaintenanceTicket.json();
+      const updatedDoc = updatePayload.ticket;
+      const cacheKey = ticketKey(updatedDoc);
+      setFullTicketCacheByKey((prev) => ({ ...prev, [cacheKey]: updatedDoc }));
+    } catch (errorUpdate) {
+      alert(`Update failed: ${errorUpdate.message || errorUpdate}`);
+    } finally {
+      setIsUpdatingActionState(false);
+    }
+  }
 
   // stable click handler so scope is never weird/minified
   const handlePadClick = React.useCallback((clickedPadId) => {
@@ -1441,73 +1548,164 @@ const fleetSummary = (() => {
             <h2 style={styles.ticketsTitle}>Live Maintenance Log</h2>
             <div>
               {ticketsToShow.length > 0 ? (
-                ticketsToShow.map((t, idx) => {
-                  const id = t._id || `${t.assetId}-${t.createdAt || idx}`;
-                  const pr = t.priority || "High";
-                  const st = t.status || "Open";
-                  const atts = Array.isArray(t.attachments) ? t.attachments : [];
-                  const ev = t.evidence || null;
+                ticketsToShow.map((ticketMin, rowIndex) => {
+                  const key = ticketKey(ticketMin);
+                  const pr = ticketMin.priority || "High";
+                  const st = ticketMin.status || "Open";
+                  const attachmentsArray = Array.isArray(ticketMin.attachments) ? ticketMin.attachments : [];
+                  const legacyEvidence = ticketMin.evidence || null;
+
+                  // badge content from LIST doc
+                  const badgeInfo = buildBadgeFromListItem(ticketMin);
+                  const badgeColors = badgeColorsForLevel(badgeInfo.level);
+                  const isExpanded = expandedTicketKey === key;
+                  const fullDoc = fullTicketCacheByKey[key] || ticketMin; // render min while full loads
+
                   return (
-                    <div key={id} style={styles.ticketItem}>
+                    <div key={key || rowIndex} style={styles.ticketItem}>
                       <p>
                         <span style={priorityStyle(pr)}>{pr}</span>
                         <span style={statusStyle(st)}>{st}</span>
-                        &nbsp; <strong>Asset:</strong> {t.assetId} &nbsp;|&nbsp; <strong>Issue:</strong> {t.issue || "—"}
+                        &nbsp; <strong>Asset:</strong> {ticketMin.asset?.id || ticketMin.assetId || "—"}
+                        &nbsp;|&nbsp; <strong>Issue:</strong> {ticketMin.issue || "—"}
+                        &nbsp;|&nbsp;
+                        {/* Badge button — toggles inline details */}
+                        <button
+                          onClick={() => onToggleTicketRow(ticketMin)}
+                          title="Details"
+                          style={{
+                            background: badgeColors.bg, color: badgeColors.fg, border: `1px solid ${badgeColors.bd}`,
+                            borderRadius: 16, padding: "4px 10px", fontSize: 12, cursor: "pointer",
+                            marginLeft: 8, whiteSpace: "nowrap"
+                          }}
+                        >
+                          {badgeInfo.text || "View"}
+                        </button>
                       </p>
 
-                      {atts.length > 0 && (
+                      {attachmentsArray.length > 0 && (
                         <p style={{ marginTop: 4 }}>
-                          {atts.map((a, i) => (
-                            <span key={i} style={chip(String(a))}>{String(a)}</span>
+                          {attachmentsArray.map((attachmentItem, attachmentIdx) => (
+                            <span key={attachmentIdx} style={chip(String(attachmentItem))}>
+                              {String(attachmentItem)}
+                            </span>
                           ))}
                         </p>
                       )}
 
-                      {ev && (
+                      {legacyEvidence && (
                         <details style={{ marginTop: 6 }}>
                           <summary style={{ cursor: "pointer", color: "#1d4ed8", fontWeight: 600 }}>Evidence</summary>
                           <div style={{ paddingTop: 6 }}>
-                            {ev.stats && (
+                            {legacyEvidence.stats && (
                               <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: "#0f172a" }}>
-                                {"mean" in ev.stats && <li>Mean: <b>{Number(ev.stats.mean).toFixed(2)}</b> kWh</li>}
-                                {"p90" in ev.stats && <li>p90: <b>{Number(ev.stats.p90).toFixed(2)}</b> kWh</li>}
-                                {"min" in ev.stats && "max" in ev.stats && (
-                                  <li>Range: <b>{Number(ev.stats.min).toFixed(3)}</b>–<b>{Number(ev.stats.max).toFixed(3)}</b> kWh</li>
+                                {"mean" in legacyEvidence.stats && (
+                                  <li>Mean: <b>{Number(legacyEvidence.stats.mean).toFixed(2)}</b> kWh</li>
+                                )}
+                                {"p90" in legacyEvidence.stats && (
+                                  <li>p90: <b>{Number(legacyEvidence.stats.p90).toFixed(2)}</b> kWh</li>
+                                )}
+                                {"min" in legacyEvidence.stats && "max" in legacyEvidence.stats && (
+                                  <li>Range: <b>{Number(legacyEvidence.stats.min).toFixed(3)}</b>–<b>{Number(legacyEvidence.stats.max).toFixed(3)}</b> kWh</li>
                                 )}
                               </ul>
                             )}
-                            {Array.isArray(ev.spikes) && ev.spikes.length > 0 && (
+                            {Array.isArray(legacyEvidence.spikes) && legacyEvidence.spikes.length > 0 && (
                               <p style={{ fontSize: 13, color: "#0f172a", marginTop: 4 }}>
                                 Spikes:{" "}
-                                {ev.spikes.slice(0, 3).map((s, i) => (
-                                  <span key={i}>
-                                    <b>{Number(s.v ?? s.value ?? s).toFixed(3)}</b>{s.ts ? ` @ ${s.ts}` : ""}
-                                    {i < Math.min(2, ev.spikes.length - 1) ? ", " : ""}
+                                {legacyEvidence.spikes.slice(0, 3).map((spikeItem, spikeIdx) => (
+                                  <span key={spikeIdx}>
+                                    <b>{Number(spikeItem.v ?? spikeItem.value ?? spikeItem).toFixed(3)}</b>
+                                    {spikeItem.ts ? ` @ ${spikeItem.ts}` : ""}
+                                    {spikeIdx < Math.min(2, legacyEvidence.spikes.length - 1) ? ", " : ""}
                                   </span>
                                 ))}
                               </p>
                             )}
-                            {Array.isArray(ev.kb_ids) && ev.kb_ids.length > 0 && (
+                            {Array.isArray(legacyEvidence.kb_ids) && legacyEvidence.kb_ids.length > 0 && (
                               <p style={{ marginTop: 6 }}>
-                                {ev.kb_ids.slice(0, 6).map((k, i) => (
-                                  <span key={i} style={chip(String(k))}>{String(k)}</span>
+                                {legacyEvidence.kb_ids.slice(0, 6).map((kbItem, kbIdx) => (
+                                  <span key={kbIdx} style={chip(String(kbItem))}>{String(kbItem)}</span>
                                 ))}
                               </p>
                             )}
                             <p style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>
-                              Analyzer: {ev.analyzer || "—"} &nbsp;|&nbsp; Analyzed at: {ev.analyzedAt ? new Date(ev.analyzedAt).toISOString().replace("T", " ").replace("Z", " UTC") : "—"}
+                              Analyzer: {legacyEvidence.analyzer || "—"}
+                              &nbsp;|&nbsp; Analyzed at: {legacyEvidence.analyzedAt ? fmtUTC(legacyEvidence.analyzedAt) : "—"}
                             </p>
                           </div>
                         </details>
                       )}
 
+                      {/* --- Inline details (rendered only when row is expanded) --- */}
+                      {isExpanded && (
+                        <div style={{ marginTop: 8, border: "1px solid #e5e7eb", borderRadius: 8, padding: 10, background: "#f8fafc" }}>
+                          {fullDoc.explanation?.summary && (
+                            <p style={{ margin: "4px 0", color: "#0f172a" }}>
+                              <strong>Why:</strong> {fullDoc.explanation.summary}
+                              {fullDoc.explanation.confidence != null
+                                ? ` (conf. ${Number(fullDoc.explanation.confidence).toFixed(2)})`
+                                : ""}
+                            </p>
+                          )}
+
+                          {Array.isArray(fullDoc.explanation?.evidence) && fullDoc.explanation.evidence.length > 0 && (
+                            <p style={{ margin: "4px 0", color: "#0f172a" }}>
+                              <strong>Evidence:</strong> {fullDoc.explanation.evidence.slice(0, 3).join(" • ")}
+                            </p>
+                          )}
+
+                          {Array.isArray(fullDoc.recommended_actions) && fullDoc.recommended_actions.length > 0 && (
+                            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "6px 0" }}>
+                              {fullDoc.recommended_actions.slice(0, 2).map((actionItem, actionIdx) => (
+                                <div key={actionIdx} style={{ border: "1px solid #cbd5e1", borderRadius: 8, padding: "6px 8px", background: "#ffffff" }}>
+                                  <div style={{ fontWeight: 700, marginBottom: 2 }}>{actionItem.action}</div>
+                                  <div style={{ fontSize: 12, color: "#334155" }}>
+                                    {actionItem.target ? <>Target: <b>{actionItem.target}</b><br /></> : null}
+                                    {typeof actionItem.eta_hours === "number" ? <>ETA: <b>{actionItem.eta_hours} h</b><br /></> : null}
+                                    {typeof actionItem.sla_hours === "number" ? <>SLA: <b>{actionItem.sla_hours} h</b><br /></> : null}
+                                    {actionItem.state ? <>State: <b>{actionItem.state}</b></> : null}
+                                  </div>
+                                  <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                                    <button
+                                      disabled={isUpdatingActionState}
+                                      onClick={() => onUpdateRecommendedAction(key, actionIdx, "planned")}
+                                      style={{ border: "1px solid #1d4ed8", color: "#1d4ed8", background: "white", borderRadius: 6, padding: "4px 8px", cursor: "pointer" }}
+                                    >
+                                      Plan
+                                    </button>
+                                    <button
+                                      disabled={isUpdatingActionState}
+                                      onClick={() => onUpdateRecommendedAction(key, actionIdx, "done")}
+                                      style={{ border: "1px solid #16a34a", color: "white", background: "#16a34a", borderRadius: 6, padding: "4px 8px", cursor: "pointer" }}
+                                    >
+                                      Mark done
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <div style={{ fontSize: 12, color: "#64748b" }}>
+                            <strong>Context:</strong> {fullDoc?.asset?.id || fullDoc.assetId || "—"}
+                            {fullDoc?.asset?.padId ? ` · PAD ${fullDoc.asset.padId}` : ""}
+                            {fullDoc?.time_window?.start && fullDoc?.time_window?.end
+                              ? ` · Window ${new Date(fullDoc.time_window.start).toISOString().slice(11, 16)}–${new Date(fullDoc.time_window.end).toISOString().slice(11, 16)}Z`
+                              : ""}
+                          </div>
+                        </div>
+                      )}
                       <p style={{ fontSize: "0.8rem", color: "#64748b" }}>
-                        Ticket #{t._id || "—"} created {fmtUTC(t.createdAt)}
+                        Ticket #{ticketMin.ticket_id || ticketMin._id || "—"} created {fmtUTC(ticketMin.createdAt)}
                       </p>
                     </div>
                   );
                 })
-              ) : (<p>No maintenance tickets created yet.</p>)}
+              ) : (
+                <p>No maintenance tickets created yet.</p>
+              )}
+
             </div>
           </div>
         </main>

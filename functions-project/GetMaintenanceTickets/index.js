@@ -1,142 +1,72 @@
+// GetMaintenanceTickets/index.js — LIST endpoint (no id required)
 "use strict";
-
-// --- boot log & crash guards (show up even if code fails early) ---
-const BOOT_TS = new Date().toISOString();
-console.log(`[GetMaintenanceTickets] module init @ ${BOOT_TS} (Node ${process.version})`);
-
-process.on("unhandledRejection", (reason) => {
-  console.error("[GetMaintenanceTickets] unhandledRejection:", reason);
-});
-process.on("uncaughtException", (err) => {
-  console.error("[GetMaintenanceTickets] uncaughtException:", err);
-});
 
 const { MongoClient } = require("mongodb");
 const { version: MONGODB_DRIVER_VERSION } = require("mongodb/package.json");
 
-// --- DEMO: hardcoded URI (rotate later!) ---
-const URI = process.env.MONGODB_URI || process.env.MONGO_URI;
-const DB_NAME = process.env.DATABASE_NAME;
+// ---- Environment -------------------------------------------------------------
+const MONGODB_URI  = process.env.MONGODB_URI || process.env.MONGO_URI;
+const DATABASE_NAME = process.env.DATABASE_NAME;
 const COLLECTION_NAME = "maintenance_tickets";
 
-let client = null;
-let connectPromise = null;
+// ---- Singleton Mongo Client --------------------------------------------------
+let mongoClientSingleton = null;
+let mongoConnectPromise = null;
 
-// redact credentials in logs
-const redact = (s) =>
-  s ? s.replace(/(mongodb(?:\+srv)?:\/\/)([^@]+)@/i, "$1***:***@") : s;
-
-function log(context, level, msg, meta) {
-  const payload = meta ? { msg, ...meta } : { msg };
-  try {
-    if (level === "error") context.log.error(payload);
-    else if (level === "warn") (context.log.warn || context.log)(payload);
-    else if (level === "debug") (context.log.verbose || console.debug)(payload);
-    else context.log(payload);
-  } catch {
-    // ignore context logging errors
-  }
-  // mirror to console for App Insights ingestion
-  const line =
-    `[GetMaintenanceTickets] ${level.toUpperCase()} ${msg}` +
-    (meta ? ` ${JSON.stringify(meta)}` : "");
-  if (level === "error") console.error(line);
-  else if (level === "warn") console.warn(line);
-  else console.log(line);
+function redactUri(uri) {
+  return uri ? uri.replace(/(mongodb(\+srv)?:\/\/)([^@]+)@/i, "$1***:***@") : uri;
 }
 
-function wireMongoDebug(c, context) {
+function wireMongoDebug(client, context) {
   try {
-    c.on("commandStarted", (e) => {
-      // keep only useful noise
-      if (e.commandName === "find" || e.commandName === "ping" || e.commandName === "hello") {
-        log(context, "debug", "Mongo commandStarted", {
-          commandName: e.commandName,
-          db: e.databaseName,
-          coll: e.command?.find,
-        });
-      }
-    });
-    c.on("commandSucceeded", (e) => {
-      if (e.commandName === "find" || e.commandName === "ping") {
-        log(context, "debug", "Mongo commandSucceeded", {
-          commandName: e.commandName,
-          durationMS: e.duration,
-        });
-      }
-    });
-    c.on("commandFailed", (e) => {
-      log(context, "error", "Mongo commandFailed", {
-        commandName: e.commandName,
+    client.on("commandFailed", (e) => {
+      context.log.error({
+        msg: "Mongo commandFailed",
+        command: e.commandName,
         failure: String(e.failure),
       });
     });
-  } catch (e) {
-    log(context, "warn", "Failed to wire Mongo debug hooks", { error: e.message });
-  }
+  } catch { /* optional hooks */ }
 }
 
-async function getClient(context) {
-  if (client) return client;
-
-  log(context, "info", "Creating MongoClient", {
-    driver: MONGODB_DRIVER_VERSION,
-    node: process.version,
-    uri: redact(URI),
-  });
-
-  client = new MongoClient(URI, {
+async function getMongoClient(context) {
+  if (mongoClientSingleton) return mongoClientSingleton;
+  if (!MONGODB_URI) throw new Error("MONGODB_URI is not configured");
+  mongoClientSingleton = new MongoClient(MONGODB_URI, {
     monitorCommands: true,
     serverSelectionTimeoutMS: 6000,
-    retryWrites: true,
-    maxPoolSize: 5,
+    maxPoolSize: 6,
   });
+  wireMongoDebug(mongoClientSingleton, context);
 
-  wireMongoDebug(client, context);
-
-  // dedupe concurrent connects
-  if (!connectPromise) {
-    connectPromise = client
+  if (!mongoConnectPromise) {
+    mongoConnectPromise = mongoClientSingleton
       .connect()
       .then(async () => {
-        log(context, "info", "MongoClient connected");
+        context.log({
+          msg: "MongoClient connected",
+          driver: MONGODB_DRIVER_VERSION,
+          node: process.version,
+          uri: redactUri(MONGODB_URI),
+        });
         try {
-          await client.db(DB_NAME).command({ ping: 1 });
-          log(context, "debug", "Ping OK");
+          await mongoClientSingleton.db(DATABASE_NAME).command({ ping: 1 });
         } catch (e) {
-          log(context, "warn", "Ping failed post-connect", { error: e.message });
+          context.log.warn?.({ msg: "Mongo ping failed after connect", error: e.message });
         }
       })
-      .catch((err) => {
-        log(context, "error", "MongoClient connect error", {
-          name: err.name,
-          message: err.message,
-          stack: err.stack,
-        });
-        client = null;
-        throw err;
-      })
-      .finally(() => {
-        // allow retry on next invocation if needed
-        connectPromise = null;
-      });
+      .finally(() => (mongoConnectPromise = null));
   }
-
-  await connectPromise;
-  return client;
+  await mongoConnectPromise;
+  return mongoClientSingleton;
 }
 
-module.exports = async function (context, req) {
-  const start = Date.now();
-  log(context, "info", "Function start", {
-    method: req.method,
-    url: req.originalUrl || "",
-    query: req.query,
-  });
+// ---- Handler -----------------------------------------------------------------
+module.exports = async function GetMaintenanceTickets(context, req) {
+  const requestStartedAt = Date.now();
 
   // CORS / preflight
   if (req.method === "OPTIONS") {
-    log(context, "debug", "Handling CORS preflight");
     context.res = {
       status: 204,
       headers: {
@@ -149,45 +79,90 @@ module.exports = async function (context, req) {
     return;
   }
 
+  if (req.method !== "GET") {
+    context.res = { status: 405, body: "Use GET." };
+    return;
+  }
+
   try {
-    const c = await getClient(context);
-    const col = c.db(DB_NAME).collection(COLLECTION_NAME);
+    // ---- Read query params (NO id/ticket_id here) ---------------------------
+    const query_viewParam = String(req.query.view || "full").toLowerCase(); // "min" | "full"
+    const query_limitParam = Math.min(Math.max(parseInt(req.query.limit || "50", 10), 1), 200);
+    const query_offsetParam = Math.max(parseInt(req.query.offset || "0", 10), 0);
+    const query_sortParam = (req.query.sort || "desc").toLowerCase() === "asc" ? 1 : -1;
 
-    log(context, "debug", "Running query", {
-      db: DB_NAME,
-      collection: COLLECTION_NAME,
-      sort: { createdAt: -1 },
-      limit: 10,
-    });
+    const query_statusFilter = req.query.status ? String(req.query.status) : null;         // Open|InProgress|Closed
+    const query_levelFilter  = req.query.level  ? String(req.query.level)  : null;         // Low|Medium|High|Critical
+    const query_assetId      = req.query.assetId ? String(req.query.assetId) : null;       // legacy assetId or asset.id
+    const query_padId        = req.query.padId ? String(req.query.padId) : null;           // asset.padId
+    const query_sinceDate    = req.query.since ? new Date(req.query.since) : null;         // ISO string
 
-    const tickets = await col.find({}).sort({ createdAt: -1 }).limit(10).toArray();
+    // ---- Build Mongo filter --------------------------------------------------
+    const mongoFilter = {};
+    if (query_statusFilter) mongoFilter.status = query_statusFilter;
+    if (query_levelFilter)  mongoFilter["risk.level"] = query_levelFilter;
+    if (query_assetId)      mongoFilter.$or = [{ assetId: query_assetId }, { "asset.id": query_assetId }];
+    if (query_padId)        mongoFilter["asset.padId"] = query_padId;
+    if (query_sinceDate && !isNaN(query_sinceDate.getTime())) {
+      mongoFilter.createdAt = { $gte: query_sinceDate };
+    }
 
-    log(context, "info", "Query complete", { count: tickets.length });
+    // ---- Projection for min view (badge + inline open needs) ----------------
+    const mongoProjection =
+      query_viewParam === "min"
+        ? {
+            _id: 1,
+            ticket_id: 1,
+            issue: 1,
+            priority: 1,
+            status: 1,
+            createdAt: 1,
+            "asset.id": 1,
+            "asset.padId": 1,
+            "risk.level": 1,
+            "risk.score": 1,
+            "risk.top_factors": { $slice: 1 },
+            time_window: 1,
+            "explanation.summary": 1
+          }
+        : undefined; // full document
 
+    // ---- Query Mongo ---------------------------------------------------------
+    const mongoClient = await getMongoClient(context);
+    const ticketsCollection = mongoClient.db(DATABASE_NAME).collection(COLLECTION_NAME);
+
+    const mongoCursor = ticketsCollection
+      .find(mongoFilter, mongoProjection ? { projection: mongoProjection } : undefined)
+      .sort({ createdAt: query_sortParam })
+      .skip(query_offsetParam)
+      .limit(query_limitParam);
+
+    const ticketsArray = await mongoCursor.toArray();
+
+    // ---- Return ARRAY of tickets --------------------------------------------
     context.res = {
       status: 200,
       headers: {
         "Content-Type": "application/json",
         "Access-Control-Allow-Origin": "*",
       },
-      body: tickets,
+      body: ticketsArray,
     };
-  } catch (err) {
-    log(context, "error", "Handler error", {
-      name: err.name,
-      message: err.message,
-      stack: err.stack ? err.stack.split("\n").slice(0, 5).join(" | ") : undefined,
-    });
-
-    // Hint if it looks like network/allow-list
-    const selectionLike =
-      err.name === "MongoServerSelectionError" || /ENOTFOUND|ETIMEDOUT/i.test(String(err));
-    const tip = selectionLike
-      ? " Tip: check Atlas Network Access (Function App outbound IPs) or allow 0.0.0.0/0 temporarily."
+  } catch (handlerError) {
+    const selectionIssue =
+      handlerError.name === "MongoServerSelectionError" || /ENOTFOUND|ETIMEDOUT/i.test(String(handlerError));
+    const tip = selectionIssue
+      ? " Tip: verify Atlas Network Access (Function App outbound IPs) or allow 0.0.0.0/0 temporarily for the demo."
       : "";
-
-    context.res = { status: 500, body: `Failed to fetch tickets: ${err.message}${tip}` };
+    context.res = {
+      status: 500,
+      headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" },
+      body: `Failed to fetch tickets: ${handlerError.message}${tip}`,
+    };
   } finally {
-    log(context, "info", "Function end", { durationMS: Date.now() - start });
+    context.log({
+      msg: "GetMaintenanceTickets complete",
+      durationMS: Date.now() - requestStartedAt,
+    });
   }
 };
