@@ -40,7 +40,7 @@ function defaultPriorityFromRiskLevel(level) {
 }
 
 // --- AOAI enrichment (English; json_object) ---
-async function buildExplanationWithAOAI({ assetId, risk, features, time_window }) {
+async function buildExplanationWithAOAI({ context, assetId, risk, features, time_window }) {
   if (!AOAI_ENDPOINT || !AOAI_API_KEY || !AOAI_DEPLOYMENT) {
     throw new Error("Azure OpenAI configuration is missing.");
   }
@@ -85,21 +85,34 @@ async function buildExplanationWithAOAI({ assetId, risk, features, time_window }
   });
 
   const rawText = await resp.text();
+  context.log.info(`AOAI raw response (Status: ${resp.status}):`, rawText);
   if (!resp.ok) throw new Error(`AOAI error ${resp.status}: ${rawText.slice(0, 400)}`);
+  
+  // --- START OF FIX ---
+  // The AI's JSON is nested. We need to parse twice.
+  let parsedFromAI = {};
+  try {
+    const outerResponse = JSON.parse(rawText);
+    const contentString = outerResponse?.choices?.[0]?.message?.content;
+    if (contentString) {
+      parsedFromAI = JSON.parse(contentString);
+    }
+  } catch (e) {
+    context.log.warn("Failed to parse nested JSON from AOAI response", e.message);
+    parsedFromAI = {};
+  }
+  // --- END OF FIX ---
 
-  let parsed = {};
-  try { parsed = rawText ? JSON.parse(rawText) : {}; } catch { parsed = {}; }
-
-  // Clamp/shape
+  // Clamp/shape the data we extracted
   const out = {
-    summary: String(parsed.summary || "").slice(0, 320),
-    evidence: Array.isArray(parsed.evidence) ? parsed.evidence.slice(0, 3) : [],
-    recommended_actions: Array.isArray(parsed.recommended_actions) ? parsed.recommended_actions.slice(0, 2) : [],
-    scope: (parsed.scope && typeof parsed.scope === "object") ? parsed.scope : undefined,
-    confidence: (typeof parsed.confidence === "number") ? clamp01(parsed.confidence) : undefined
+    summary: String(parsedFromAI.summary || "").slice(0, 320),
+    evidence: Array.isArray(parsedFromAI.evidence) ? parsedFromAI.evidence.slice(0, 3) : [],
+    recommended_actions: Array.isArray(parsedFromAI.recommended_actions) ? parsedFromAI.recommended_actions.slice(0, 2) : [],
+    scope: (parsedFromAI.scope && typeof parsedFromAI.scope === "object") ? parsedFromAI.scope : undefined,
+    confidence: (typeof parsedFromAI.confidence === "number") ? clamp01(parsedFromAI.confidence) : undefined
   };
 
-  // Minimal fallback if the model returned an empty object
+  // This fallback will now only be triggered if the AI truly returns nothing useful
   if (!out.summary && out.evidence.length === 0 && out.recommended_actions.length === 0) {
     const pct   = risk?.score != null ? Math.round(clamp01(risk.score) * 100) : 70;
     const delta = features?.consumption_spike_24h != null ? Math.round(Number(features.consumption_spike_24h) * 100) : 10;
@@ -186,6 +199,7 @@ module.exports = async function CreateMaintenanceTicket(context, req) {
     if (needAI) {
       try {
         const ai = await buildExplanationWithAOAI({
+          context, // <-- Add this line
           assetId,
           risk,
           features: input.features || null,

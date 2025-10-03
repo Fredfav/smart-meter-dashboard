@@ -225,6 +225,15 @@ async function approveAndExecute() {
         issue: meta?.title,
         priority: meta?.level || "High",
         status: "Open",
+        // ADD THESE LINES to send the rich data to the backend
+        risk: {
+          level: meta?.level,
+          score: meta?.risk != null ? meta.risk / 100 : undefined
+        },
+        features: {
+          top_signals: meta?.tops
+        },
+        // The original evidence object is good to keep
         evidence: {
           risk: meta?.risk,
           level: meta?.level,
