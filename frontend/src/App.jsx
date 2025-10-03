@@ -1168,82 +1168,207 @@ useEffect(() => {
     return () => { stop = true; window.clearInterval(id); };
   }, []);
 
-  // Analyze (dry-run)
+
+// Analyze (dry-run)
   const analyze = async () => {
     const dataToAnalyze = selectedMeterId
       ? meterData.filter((d) => d.meter_id === selectedMeterId)
       : meterData;
-    if (dataToAnalyze.length === 0) return;
+    if (dataToAnalyze.length < 10) { // Require at least 10 data points for a meaningful analysis
+      alert("Not enough data to analyze for the selected asset and time range.");
+      return;
+    }
 
     setAgentResponse(null);
     setExecuting(false);
     setLoadingAnalysis(true);
+
+    // --- START: Final Corrected Feature Calculation ---
+    // 1. CRITICAL FIX: Sort the data by timestamp to ensure "recent" is accurate.
+    const sortedData = [...dataToAnalyze].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+
+    // 2. Calculate overall statistics from the full (now sorted) data window.
+    const values = sortedData.map(d => d.kilowatt_hours);
+    const sum = values.reduce((acc, v) => acc + v, 0);
+    const overallMean = sum / values.length;
+    
+    // Sort values for percentile calculations
+    const sortedValues = [...values].sort((a, b) => a - b);
+    const p90 = sortedValues[Math.floor(sortedValues.length * 0.9)];
+    const p10 = sortedValues[Math.floor(sortedValues.length * 0.1)];
+
+    // 3. Spike Calculation: Slice from the END of the SORTED array.
+    const recentSliceSize = Math.max(5, Math.floor(sortedData.length * 0.2));
+    const recentPoints = sortedData.slice(-recentSliceSize);
+    
+    const recentSum = recentPoints.reduce((acc, d) => acc + d.kilowatt_hours, 0);
+    const recentMean = recentSum / recentPoints.length;
+    
+    let consumptionSpike = 0;
+    if (overallMean > 0.01) { // Avoid division by zero
+        consumptionSpike = (recentMean / overallMean) - 1;
+    }
+    
+    // 4. Assemble the features object to send to the AI.
+    const features = {
+      top_signals: [],
+      consumption_spike_24h: consumptionSpike,
+      overall_mean_kwh: overallMean,
+      overall_p90_kwh: p90,
+      overall_p10_kwh: p10,
+      count: sortedData.length,
+    };
+
+    // 5. Create a human-readable "top signal" if the spike is significant.
+    if (consumptionSpike && consumptionSpike > 0.10) { // Spike is > 10%
+      features.top_signals.push({
+        name: "24h_consumption_spike",
+        value: Number(consumptionSpike.toFixed(3)),
+        risk: Math.min(0.95, consumptionSpike * 1.5) // Simple risk heuristic
+      });
+    }
+    // --- END: Final Corrected Feature Calculation ---
 
     const history = agentResponse?.history || [];
     try {
       const res = await fetch(AGENT_API_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ meterData: dataToAnalyze, conversationHistory: history, allowActions: false }),
+        body: JSON.stringify({
+          meterData: dataToAnalyze,
+          conversationHistory: history,
+          allowActions: false,
+          features: features
+        }),
       });
       if (!res.ok) throw new Error(`AI Agent failed: ${res.status}`);
       setAgentResponse(await res.json());
     } catch (e) {
       setAgentResponse((prev) => ({ ...(prev || {}), final_plan: `Error: Could not get analysis. ${e.message}` }));
-    } finally { setLoadingAnalysis(false); }
+    } finally {
+      setLoadingAnalysis(false);
+    }
   };
 
   // Approve (execute)
   const approve = async () => {
-    if (executing) return;         // guard double-click
+    if (executing) return;
     if (!agentResponse) return;
-
-    const dataToAnalyze = selectedMeterId
-      ? meterData.filter((d) => d.meter_id === selectedMeterId)
-      : meterData;
-    if (dataToAnalyze.length === 0) return;
-
-    // --- Build a unique action list: at most one of each (keyed by function+args)
-    const proposals = agentResponse?.evidence?.proposed_actions || [];
-    const unique = [];
-    const seen = new Set();
-
     setExecuting(true);
+
+    // Define the API endpoints for the two-step execution
+    const createTicketUrl = `${API_BASE}/api/CreateMaintenanceTicket`;
+    const recordImpactUrl = `${API_BASE}/api/RecordExecutionImpact`;
+
+    // Extract the AI's proposed actions to build the payloads
+    const proposals = agentResponse?.evidence?.proposed_actions || [];
+    const ticketProposal = proposals.find(p => p.function === 'create_maintenance_ticket');
+    const controlProposal = proposals.find(p => p.function === 'control_simulator');
+
+    let ticketId = null;
+    let ticketResponse = {};
+    let impactResponse = {};
+
     try {
-      const res = await fetch(AGENT_API_URL, {
+      // --- STEP 1: Create the Maintenance Ticket based on the AI's proposal ---
+      if (!ticketProposal || !ticketProposal.args) {
+        throw new Error("AI plan did not include a valid proposal to create a ticket.");
+      }
+
+      const ticketPayload = {
+        assetId: ticketProposal.args.assetId,
+        issue: ticketProposal.args.issue || "Issue identified by Autonomous Agent",
+        priority: ticketProposal.args.priority || "High",
+        status: "Open",
+        attachments: ticketProposal.args.attachments,
+        analyzer: "AutonomousAgent+Approve",
+        explanation: {
+            summary: agentResponse.final_plan,
+            evidence: Object.entries(agentResponse.evidence?.stats || {}).map(([k,v]) => `${k}: ${v.toFixed(2)}`),
+            confidence: agentResponse.evidence?.confidence
+        },
+        recommended_actions: agentResponse.evidence.proposed_actions,
+        evidence: agentResponse.evidence
+      };
+
+      const ticketRes = await fetch(createTicketUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          meterData: dataToAnalyze,
-          conversationHistory: agentResponse?.history || [],
-          allowActions: true,
-          executeActions: unique,     // ← de-duplicated
-        }),
+        body: JSON.stringify(ticketPayload),
       });
-      if (!res.ok) throw new Error(`AI Agent failed: ${res.status}`);
-      const body = await res.json();
+      ticketResponse = await ticketRes.json();
+      if (!ticketRes.ok) {
+        throw new Error(ticketResponse.error || "Failed to create maintenance ticket");
+      }
+      // Use the robust ID finder from our previous fix
+      ticketId = ticketResponse?.ticket?._id || ticketResponse?._id || ticketResponse?.insertedId || ticketResponse?.id || ticketResponse?.ticketId;
+      if (!ticketId) {
+        throw new Error("Ticket was created but no ID was returned from the API.");
+      }
 
-      // Keep your state updates
-      setAgentResponse((prev) => ({
-        ...(prev || {}),
-        final_plan: prev?.final_plan || body?.final_plan || "",
-        evidence: { ...(prev?.evidence || {}), ...(body?.evidence || {}) },
-        history: prev?.history || body?.history || [],
+      // --- STEP 2: Record Execution Impact (which also triggers the control simulator) ---
+      if (!controlProposal || !controlProposal.args) {
+        throw new Error("AI plan did not include a valid control action proposal.");
+      }
+
+      const meterId = controlProposal.args.meterId;
+      const padId = METER_TO_PAD[meterId]; // Use the helper map defined in this file
+
+      const impactPayload = {
+        meterId: meterId,
+        padId: padId,
+        ticketId: ticketId, // Pass the new ticket ID from Step 1
+        action: controlProposal.args.action || "reduce_load",
+        derate_pct: controlProposal.args.value,
+        duration_min: 5, // Default duration, as it's not in the agent's plan
+        agentRunId: agentResponse?.evidence?.agentRunId || null,
+      };
+
+      const impactRes = await fetch(recordImpactUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(impactPayload),
+      });
+      impactResponse = await impactRes.json();
+      if (!impactRes.ok) {
+        throw new Error(impactResponse.error || "Failed to record execution impact");
+      }
+
+      // --- FINALIZE: Update UI with combined results from both steps ---
+      const finalExecutedActions = [
+        {
+          function: "create_maintenance_ticket",
+          ok: true,
+          status: ticketRes.status,
+          response: { body: ticketResponse },
+        },
+        ...(impactResponse?.evidence?.executed_actions || [])
+      ];
+      
+      setAgentResponse(prev => ({
+        ...prev,
+        evidence: {
+          ...prev.evidence,
+          executed_actions: finalExecutedActions
+        }
       }));
 
-      // (optional) Pull the latest tickets once; freeze prevents flicker
-      try {
-        const t = await fetch(`${TICKETS_API_URL}?view=full&limit=50&sort=desc`);
-        if (t.ok) {
-          const list = await t.json();
-          setTickets(Array.isArray(list) ? list : []);
-        }
-      } catch {}
+      // Refresh the main ticket list to show the new ticket immediately
+      setTicketsFreezeUntil(Date.now() + 5000); // Prevent UI flicker for 5 seconds
+      const t = await fetch(`${TICKETS_API_URL}?view=full&limit=50&sort=desc`);
+      if (t.ok) setTickets(await t.json());
+
     } catch (e) {
-      setAgentResponse((prev) => ({
-        ...(prev || {}),
-        evidence: { ...(prev?.evidence || {}), executed_actions: [{ function: "execute", ok: false, error: e.message }] },
-        final_plan: prev?.final_plan || "Execution attempted.",
+      // Update the UI to show the error
+      setAgentResponse(prev => ({
+        ...prev,
+        evidence: {
+          ...(prev.evidence || {}),
+          executed_actions: [
+            ...(prev.evidence?.executed_actions || []),
+            { function: "execute_plan", ok: false, error: e.message }
+          ]
+        },
       }));
     } finally {
       setExecuting(false);

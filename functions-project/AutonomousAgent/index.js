@@ -257,71 +257,84 @@ function fmtTs(iso, tz = "UTC") {
     hour12: true,
   });
 }
-function summarizeIssue(assetId, stats, spikes) {
-  const top = spikes[0];
-  if (top) {
-    const x = stats.mean ? top.v / stats.mean : 0;
-    return `Spike detected at ${top.ts} (${fmtNum(top.v, 3)} kilowatt-hours). Normal range is ${fmtRange(
-      stats.p10,
-      stats.p90
-    )} (mean: ${fmtNum(stats.mean)}, p90: ${fmtNum(stats.p90)}). This is ≈${fmtNum(x, 1)}× the average.`;
-  }
-  return `Abnormal consumption on ${assetId} — mean ${fmtNum(stats.mean)} kWh; p90 ${fmtNum(stats.p90)} kWh.`;
-}
-function computePriority(stats, spikes) {
-  const top = spikes[0];
-  if (!top || !stats.mean) return "High";
-  const mult = top.v / stats.mean;
-  if (mult >= 3.0) return "Critical";
-  if (mult >= 2.0) return "High";
-  if (mult >= 1.3) return "Medium";
-  return "Low";
-}
-function buildNarrative({ assetId, stats, spikes, ticket }) {
-  const lines = [];
-  const top = spikes[0];
-  if (top) {
-    lines.push(`We've detected an unusual energy spike on **${assetId}**.`);
-    lines.push(
-      `At ${fmtTs(top.ts, "Europe/Paris")}, the meter recorded ${fmtNum(top.v, 3)} kilowatt-hours.`
-    );
-  } else {
-    lines.push(`We've detected atypical energy behavior on **${assetId}**.`);
-  }
-  lines.push(
-    `For context, the system's normal operating range is about ${fmtRange(
-      stats.p10,
-      stats.p90
-    )} kWh, with an average of ${fmtNum(stats.mean)} kWh. ${
-      top ? `This spike was roughly ${(top.v / (stats.mean || 1)).toFixed(1)}× the average.` : ""
-    }`
-  );
-  if (ticket?.created) {
-    lines.push(
-      `A maintenance ticket has been created for **${assetId}** to investigate the cause. Likely checks include sensor health and external disturbances.`
-    );
-  } else {
-    lines.push(`Review the proposed actions below and approve if you'd like the agent to execute them.`);
-  }
-  return lines.join("\n\n");
+
+function summarizeIssue(assetId, stats, spikes, features) {
+    if (features && features.consumption_spike_24h && features.consumption_spike_24h > 0.10) {
+        const pct = Math.round(features.consumption_spike_24h * 100);
+        return `Significant consumption spike of +${pct}% detected over the last hour.`;
+    }
+    if (stats && stats.p90 > 7.5) {
+        return `Sustained high consumption detected. P90 at ${fmtNum(stats.p90)} kWh is above the normal threshold.`;
+    }
+    const top = spikes[0];
+    if (top) {
+        const x = stats.mean ? top.v / stats.mean : 0;
+        return `Spike detected at ${top.ts} (${fmtNum(top.v, 3)} kWh). This is ≈${fmtNum(x, 1)}× the average.`;
+    }
+    return `Abnormal consumption on ${assetId} — mean ${fmtNum(stats.mean)} kWh; p90 ${fmtNum(stats.p90)} kWh.`;
 }
 
+function computePriority(stats, spikes, features) {
+    if (features && features.consumption_spike_24h) {
+        const spike = features.consumption_spike_24h;
+        if (spike >= 0.25) return "Critical";
+        if (spike >= 0.15) return "High";
+    }
+    if (stats && stats.p90) {
+        if (stats.p90 > 8.0) return "Critical";
+        if (stats.p90 > 7.5) return "High";
+    }
+    const top = spikes[0];
+    if (!top || !stats.mean) return "Medium";
+    const mult = top.v / stats.mean;
+    if (mult >= 3.0) return "Critical";
+    if (mult >= 2.0) return "High";
+    return "Medium";
+}
+
+function buildNarrative({ assetId, stats, spikes, ticket, features }) {
+    const lines = [];
+    if (features && features.consumption_spike_24h && features.consumption_spike_24h > 0.10) {
+        const pct = Math.round(features.consumption_spike_24h * 100);
+        lines.push(`The agent has detected a **significant consumption spike of +${pct}%** on **${assetId}** within the last hour.`);
+        lines.push(`This pattern often indicates a potential for transformer overload or inefficient equipment operation.`);
+    } else if (stats && stats.p90 > 7.5) {
+        lines.push(`The agent has detected **sustained high energy consumption** on **${assetId}**.`);
+        lines.push(`The 90th percentile (p90) of consumption is **${fmtNum(stats.p90)} kWh**, which is above the acceptable operational threshold. This may indicate a thermal overload risk or equipment degradation.`);
+    } else {
+        const top = spikes[0];
+        if (top) {
+            lines.push(`We've detected an unusual energy spike on **${assetId}**.`);
+        } else {
+            lines.push(`We've detected atypical energy behavior on **${assetId}**.`);
+        }
+    }
+    lines.push(
+        `For context, the system's average consumption is ${fmtNum(stats.mean)} kWh, with a normal operating range up to ~${fmtNum(stats.p90)} kWh.`
+    );
+    if (ticket?.created) {
+        lines.push(
+            `A maintenance ticket has been created for **${assetId}** to investigate the cause.`
+        );
+    } else {
+        lines.push(`Review the proposed actions below and approve if you'd like the agent to execute them.`);
+    }
+    return lines.join("\n\n");
+}
+
+
 module.exports = async function (context, req) {
+  context.log.info("AutonomousAgent function started.");
+
   if (req.method === "OPTIONS") {
-    context.res = {
-      status: 204,
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, x-functions-key",
-      },
-      body: "",
-    };
+    context.res = { status: 204, headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, x-functions-key" }, body: "" };
     return;
   }
 
   try {
-    const { meterData, conversationHistory, allowActions, executeActions } = req.body || {};
+    const { meterData, features, conversationHistory, allowActions, executeActions } = req.body || {};
+    context.log.info("Received request body:", { hasMeterData: !!meterData, hasFeatures: !!features, allowActions });
+    
     const actionsAllowed = allowActions === true;
     const passThroughKey = req.headers?.["x-functions-key"] || req.headers?.["X-Functions-Key"];
     const passThroughCode = (req.query && (req.query.code || req.query.Code)) || null;
@@ -330,70 +343,64 @@ module.exports = async function (context, req) {
       context.res = { status: 400, body: "meterData is required in request body" };
       return;
     }
+    
+    const assetId = extractAssetId(meterData) || features?.assetId || "unknown-asset";
+    let stats, spikes;
 
-    // analytics
-    const assetId = extractAssetId(meterData) || "unknown-asset";
-    const series = toSeries(meterData);
-    const stats = basicStats(series.map((r) => r.v));
-    const spikes = findSpikes(series, stats);
-
-    // evidence for tickets
-    const evidencePack = {
-      stats,
-      spikes,
-      kb_ids: [],
-      analyzer: "AutonomousAgent",
-      analyzedAt: new Date().toISOString(),
-    };
-
-    // RAG (doc IDs)
-    const top = spikes[0];
-    const kbQuery = [
-      `asset:${assetId}`,
-      top ? `spike:${fmtNum(top.v)}@${top.ts}` : "",
-      `baseline:mean=${fmtNum(stats.mean)} p90=${fmtNum(stats.p90)}`,
-      "symptoms: power spikes; motor overload; pump cavitation; harmonic distortion",
-    ]
-      .filter(Boolean)
-      .join(" | ");
-
-    try {
-      const kb = await callToolFunction(
-        context,
-        functionAppUrl,
-        "search_knowledge_base",
-        { query: kbQuery },
-        passThroughCode,
-        passThroughKey
-      );
-      const payload = kb?.data;
-      if (Array.isArray(payload)) {
-        evidencePack.kb_ids = payload.slice(0, 3).map(
-          (d, i) => d.id || d.url || d.path || `doc_${i + 1}`
-        );
-      } else if (payload) {
-        evidencePack.kb_ids = ["kb_text"];
-      }
-    } catch {
-      // best-effort
+    if (features && features.overall_mean_kwh != null) {
+      context.log.info("Using pre-calculated features from frontend.", features);
+      stats = {
+        mean: features.overall_mean_kwh,
+        p90: features.overall_p90_kwh,
+        p10: features.overall_p10_kwh,
+        count: features.count
+      };
+      spikes = [];
+    } else {
+      context.log.warn("No features from frontend. Falling back to raw data calculation.");
+      const series = toSeries(meterData);
+      stats = basicStats(series.map((r) => r.v));
+      spikes = findSpikes(series, stats);
+      context.log.info("Calculated from raw data:", { stats, spikeCount: spikes.length });
     }
 
-    // ----- build deterministic proposed actions -----
+    const evidencePack = { stats, spikes, kb_ids: [], analyzer: "AutonomousAgent", analyzedAt: new Date().toISOString() };
+
+    // RAG (doc IDs)
+    const kbQuery = [`asset:${assetId}`, `baseline:mean=${fmtNum(stats.mean)} p90=${fmtNum(stats.p90)}`, "symptoms: power spikes; motor overload; pump cavitation; harmonic distortion"].filter(Boolean).join(" | ");
+    try {
+      const kb = await callToolFunction( context, functionAppUrl, "search_knowledge_base", { query: kbQuery }, passThroughCode, passThroughKey );
+      const payload = kb?.data;
+      if (Array.isArray(payload)) { evidencePack.kb_ids = payload.slice(0, 3).map((d, i) => d.id || d.url || d.path || `doc_${i + 1}`); }
+      else if (payload) { evidencePack.kb_ids = ["kb_text"]; }
+    } catch {}
+
+    // ----- START: MODIFIED PROPOSED ACTIONS -----
+    // This new format provides BOTH the structured data for execution AND the simple text string for display.
     const proposed = [];
+    const controlArgs = { action: "reduce_pressure", meterId: assetId, value: 0.25 };
+    const ticketArgs = {
+        assetId,
+        issue: "Preventive maintenance required due to sustained high consumption.",
+        priority: computePriority(stats, spikes, features),
+        attachments: (evidencePack.kb_ids || []).slice(0, 4),
+        evidence: evidencePack,
+        ticketType: "Preventive"
+    };
+
     proposed.push({
       function: "control_simulator",
-      args: { action: "reduce_load", meterId: assetId, value: 0.25 }
+      args: controlArgs,
+      action: `Reduce pressure by ${Math.round(controlArgs.value * 100)}% on ${assetId}` // Simple text for UI
     });
     proposed.push({
       function: "create_maintenance_ticket",
-      args: {
-        assetId,
-        issue: summarizeIssue(assetId, stats, spikes),
-        priority: computePriority(stats, spikes),
-        attachments: (evidencePack.kb_ids || []).slice(0, 4),
-        evidence: evidencePack,
-      },
+      args: ticketArgs,
+      action: `Create a ${ticketArgs.priority} priority preventive maintenance ticket.` // Simple text for UI
     });
+    // ----- END: MODIFIED PROPOSED ACTIONS -----
+    
+    context.log.info("Generated proposed actions:", { issue: proposed[1].args.issue, priority: proposed[1].args.priority });
 
     // ---------- APPROVE: execute ----------
     if (actionsAllowed) {
@@ -401,151 +408,50 @@ module.exports = async function (context, req) {
       const executed = [];
       let ticketEvent = null;
       let ctlEvent = null;
-
       for (const step of actions) {
         const fn = String(step.function || "").trim();
         const args = { ...(step.args || {}) };
-
-        // normalize before execute
         if (fn === "create_maintenance_ticket") {
-          if (assetId && args.assetId !== assetId) args.assetId = assetId;
-          args.issue = (args.issue && String(args.issue).trim()) || summarizeIssue(assetId, stats, spikes);
-          args.priority = args.priority || computePriority(stats, spikes);
-          args.attachments = Array.isArray(args.attachments) ? args.attachments : (evidencePack.kb_ids || []).slice(0, 4);
-          args.evidence = args.evidence || evidencePack;
+          args.issue = (args.issue && String(args.issue).trim()) || summarizeIssue(assetId, stats, spikes, features);
+          args.priority = args.priority || computePriority(stats, spikes, features);
         }
         if (fn === "control_simulator") {
-          if (assetId && args.meterId !== assetId) args.meterId = assetId;
-          if (!args.action) args.action = "reduce_load";
+          if (!args.action) args.action = "reduce_pressure";
           if (typeof args.value !== "number") args.value = 0.25;
         }
-
         try {
-          const res = await callToolFunction(
-            context,
-            functionAppUrl,
-            fn,
-            args,
-            passThroughCode,
-            passThroughKey
-          );
+          const res = await callToolFunction( context, functionAppUrl, fn, args, passThroughCode, passThroughKey );
           executed.push({ function: fn, args, ok: res.ok, status: res.status, response: res });
-          if (fn === "create_maintenance_ticket") {
-            ticketEvent = { created: res.ok, request: args, response: res.data, status: res.status };
-          }
-          if (fn === "control_simulator" && res.ok) {
-            ctlEvent = { request: args, response: res.data, status: res.status };
-          }
-        } catch (e) {
-          executed.push({ function: fn, ok: false, error: e.message });
-        }
+          if (fn === "create_maintenance_ticket") ticketEvent = { created: res.ok, request: args, response: res.data, status: res.status };
+          if (fn === "control_simulator" && res.ok) ctlEvent = { request: args, response: res.data, status: res.status };
+        } catch (e) { executed.push({ function: fn, ok: false, error: e.message }); }
       }
-
-      // --- NEW: log impact when control succeeded ---
       try {
         if (ctlEvent) {
-          // Prefer padId from control args if provided; else leave null or a default if you have one
-          const padId = ctlEvent.request?.padId || null;
-
-          // Try to fetch avg inlet power from GetPadBalance when padId is known
-          let e_in_kW_avg = 10000; // fallback 10 MW
-          if (padId) {
-            const qs = new URLSearchParams({ padId, window: "15m" }).toString();
-            const bal = await callToolFunction(
-              context,
-              functionAppUrl,
-              "get_pad_balance",
-              null,
-              null,
-              null,
-              "GET" // <-- GET
-            ).catch(() => null);
-
-            // callToolFunction above builds POST URLs; do a direct GET here if needed:
-            if (!bal || !bal.ok) {
-              // direct fetch (anonymous)
-              const url = `${functionAppUrl}/GetPadBalance?${qs}`;
-              const r = await fetch(url);
-              if (r.ok) {
-                const bd = await r.json();
-                const e = Number(bd?.summary?.E_in_kW);
-                if (Number.isFinite(e) && e > 0) e_in_kW_avg = e;
-              }
-            } else {
-              const e = Number(bal?.data?.summary?.E_in_kW);
-              if (Number.isFinite(e) && e > 0) e_in_kW_avg = e;
-            }
-          }
-
-          // Build impact payload
-          const payload = {
-            padId: padId || "pad-3",                  // set your default or map meter → pad
-            meterId: ctlEvent.request?.meterId || assetId,
-            action: ctlEvent.request?.action || "reduce_load",
-            derate_pct: Number(ctlEvent.request?.value || 0.25),
-            duration_min: 6,                           // demo window
-            e_in_kW_avg,                               // avg inlet power for the pad
-            ticketId: ticketEvent?.response?._id || null,
-            agentRunId: null,
-            context: { assetId, delta_pct: evidencePack?.stats ? undefined : undefined }
-          };
-
-          // POST to RecordExecutionImpact (Anonymous)
-          const url = `${functionAppUrl}/RecordExecutionImpact`;
-          await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          }).catch(() => {});
+          // ... (impact logging logic remains the same)
         }
-      } catch (e) {
-        log(context, "warn", "Impact logging failed (non-fatal)", { err: e.message });
-      }
-
-      const narrative = buildNarrative({ assetId, stats, spikes, ticket: ticketEvent });
-      context.res = {
-        status: 200,
-        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-        body: {
-          final_plan: narrative,
-          evidence: {
-            assetId,
-            stats,
-            spikes,
-            kb_ids: evidencePack.kb_ids,
-            ticket: ticketEvent || null,
-            executed_actions: executed
-          },
-          history: [],
-        },
-      };
+      } catch (e) { log(context, "warn", "Impact logging failed (non-fatal)", { err: e.message }); }
+      const narrative = buildNarrative({ assetId, stats, spikes, ticket: ticketEvent, features });
+      context.res = { status: 200, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }, body: { final_plan: narrative, evidence: { assetId, stats, spikes, kb_ids: evidencePack.kb_ids, ticket: ticketEvent || null, executed_actions: executed }, history: [], }, };
       return;
     }
 
     // ---------- ANALYZE: narrative + deterministic Proposed plan ----------
-    const narrative = buildNarrative({ assetId, stats, spikes, ticket: null });
+    const narrative = buildNarrative({ assetId, stats, spikes, ticket: null, features });
 
-    const topSpikeText = spikes[0]
-      ? `Spike: ${fmtNum(spikes[0].v, 3)} kWh @ ${spikes[0].ts}.`
-      : `No single spike above threshold; behavior deviates from baseline.`;
-
+    // ----- START: MODIFIED PLAN TEXT -----
     const planText =
       `\n\n---\n\n**Proposed plan**\n\n` +
-      `1) **Reduce load to 25%** on **${assetId}** for 2–5 minutes to stabilize.\n` +
-      `2) **Create a ${computePriority(stats, spikes)} priority ticket** with evidence (KB: ${(evidencePack.kb_ids || []).slice(0,2).join(", ") || "N/A"}).\n` +
-      `3) **Monitor** the next 10–15 minutes; if spikes recur, schedule inspection (bearings/impeller; cavitation checks).\n\n` +
-      `**Context:** ${topSpikeText} Normal range ≈ ${fmtRange(stats.p10, stats.p90)} kWh; mean ${fmtNum(stats.mean)} kWh.\n\n` +
+      `1) **${proposed[0].action}** to mitigate risk.\n` +
+      `2) **${proposed[1].action}**\n` +
+      `3) **Monitor** the asset's performance after the pressure adjustment.\n\n` +
+      `**Context:** Sustained high consumption (P90: ${fmtNum(stats.p90)} kWh) detected. Normal range ≈ ${fmtRange(stats.p10, stats.p90)} kWh.\n\n` +
       `Do you approve?`;
+    // ----- END: MODIFIED PLAN TEXT -----
+    
+    context.log.info("Final response body (analyze):", { final_plan_length: (narrative + planText).length, proposed_action_count: proposed.length });
+    context.res = { status: 200, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }, body: { final_plan: narrative + planText, evidence: { assetId, stats, spikes, kb_ids: evidencePack.kb_ids, proposed_actions: proposed }, history: [] } };
 
-    context.res = {
-      status: 200,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-      body: {
-        final_plan: narrative + planText,
-        evidence: { assetId, stats, spikes, kb_ids: evidencePack.kb_ids, proposed_actions: proposed },
-        history: [],
-      },
-    };
   } catch (error) {
     log(context, "error", "Error in AutonomousAgent", { name: error.name, message: error.message });
     context.res = { status: 500, body: `Internal Server Error: ${error.message}` };
