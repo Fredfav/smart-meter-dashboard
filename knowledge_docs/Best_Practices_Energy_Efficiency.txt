@@ -1,0 +1,10 @@
+Best Practices - Energy Efficiency Program
+Document ID: BP-EE-2025-Q4
+Proactive Monitoring and Maintenance
+Our energy efficiency program is built on the principle of proactive maintenance. The data from our smart meters provides critical leading indicators of potential equipment failures.
+
+Key Indicator: 90th Percentile (p90) Consumption
+The p90 value is our primary metric for identifying assets under sustained stress. While sudden spikes are dangerous, a consistently high p90 is a more reliable indicator of developing mechanical issues such as bearing wear or fouling.
+
+Policy:
+Any asset with a p90 consumption that exceeds its designated operating parameters for more than 12 hours should be considered at risk. A "High" priority preventive maintenance ticket should be created, and a physical inspection should be scheduled. This approach allows us to address issues before they lead to costly failures and unplanned downtime, as demonstrated by the successful intervention in Incident #45C.

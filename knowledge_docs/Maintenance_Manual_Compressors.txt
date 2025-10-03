@@ -1,0 +1,28 @@
+Maintenance Manual - Rotating Compressors (All Classes)
+Document ID: MAINT-COMP-V3.0
+Section: Troubleshooting Common Faults
+Fault: Gradual Increase in Power Consumption
+Symptom: The 90th percentile (p90) of energy consumption steadily rises over a 24-48 hour period.
+
+Potential Causes:
+
+Bearing Wear (High Probability): Increased friction from a failing main drive bearing is the most common cause.
+
+Impeller Fouling: Debris or scaling on the impeller reduces efficiency, requiring more power to maintain pressure.
+
+Seal Degradation: Worn seals can cause internal pressure leaks, forcing the unit to work harder.
+
+Recommended Action: Schedule a full mechanical inspection. Prioritize checking the main drive bearing and impeller blades. Do not wait for a critical failure.
+
+Fault: Sudden Power Spikes
+Symptom: A rapid, significant increase in power draw, often followed by a shutdown.
+
+Potential Causes:
+
+Impeller Cavitation (High Probability): Caused by insufficient fluid intake or gas in the line. Extremely damaging.
+
+Electrical System Fault: A short in the motor windings.
+
+Sudden Seizure: Catastrophic failure of an internal component.
+
+Recommended Action: Immediate emergency shutdown and load reduction. Physical inspection is mandatory.

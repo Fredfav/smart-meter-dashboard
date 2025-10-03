@@ -1,16 +1,18 @@
 "use strict";
 
 const { MongoClient } = require("mongodb");
+const { OpenAIClient, AzureKeyCredential } = require("@azure/openai");
 
-// --- HARDCODED CREDENTIALS (rotate later) ---
+// --- Mongo env ---
 const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI;
+const DATABASE_NAME = process.env.DATABASE_NAME || "leafy_smart_meters";
+const COLLECTION_NAME = "knowledge_base";
+
+// --- Azure OpenAI env ---
 const AZURE_OPENAI_ENDPOINT = process.env.AZURE_OPENAI_ENDPOINT;
 const AZURE_OPENAI_KEY = process.env.AZURE_OPENAI_KEY;
-// IMPORTANT: use your **deployment name**, e.g. "text-embedding-3-small" or your custom embedding deployment ID
-const EMBEDDING_DEPLOYMENT = "text-embedding-ada-002";
+const EMBEDDING_DEPLOYMENT = process.env.AZURE_OPENAI_EMBEDDING_DEPLOYMENT_NAME || "text-embedding-ada-002";
 
-const DB_NAME = "leafy_smart_meters";
-const COLLECTION_NAME = "knowledge_base";
 
 // stable client reuse
 let client;
@@ -25,24 +27,22 @@ async function getMongo() {
   return client;
 }
 
-async function generateQueryEmbedding(query) {
+async function generateQueryEmbedding(context, query) {
   if (!AZURE_OPENAI_ENDPOINT || !AZURE_OPENAI_KEY || !EMBEDDING_DEPLOYMENT) {
     throw new Error("Azure OpenAI credentials or deployment are not set.");
   }
-  const url = `${AZURE_OPENAI_ENDPOINT}openai/deployments/${encodeURIComponent(EMBEDDING_DEPLOYMENT)}/embeddings?api-version=2023-05-15`;
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "api-key": AZURE_OPENAI_KEY },
-    body: JSON.stringify({ input: query })
-  });
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => "");
-    throw new Error(`Embeddings ${resp.status} ${resp.statusText}: ${text.slice(0,200)}`);
+  
+  const openai = new OpenAIClient(AZURE_OPENAI_ENDPOINT, new AzureKeyCredential(AZURE_OPENAI_KEY));
+
+  try {
+    const embeddingResponse = await openai.getEmbeddings(EMBEDDING_DEPLOYMENT, [query]);
+    const emb = embeddingResponse?.data?.[0]?.embedding;
+    if (!Array.isArray(emb)) throw new Error("No embedding returned from Azure OpenAI.");
+    return emb;
+  } catch(e) {
+    context.log.error("Failed to generate query embedding:", e.message);
+    throw e;
   }
-  const data = await resp.json();
-  const emb = data?.data?.[0]?.embedding;
-  if (!Array.isArray(emb)) throw new Error("No embedding returned from Azure OpenAI.");
-  return emb;
 }
 
 module.exports = async function (context, req) {
@@ -58,27 +58,48 @@ module.exports = async function (context, req) {
   }
 
   try {
-    const embedding = await generateQueryEmbedding(query);
+    const embedding = await generateQueryEmbedding(context, query);
 
     const mongo = await getMongo();
-    const col = mongo.db(DB_NAME).collection(COLLECTION_NAME);
+    const col = mongo.db(DATABASE_NAME).collection(COLLECTION_NAME);
 
+    // --- HYBRID SEARCH PIPELINE ---
     const pipeline = [
       {
-        $vectorSearch: {
-          index: "default",          // your Atlas Vector index name
-          path: "embedding",         // field holding the vector
-          queryVector: embedding,
-          numCandidates: 10,
-          limit: 3
+        $search: {
+          // Use the new, correct index name
+          index: "hybrid_search_index", 
+          compound: {
+            should: [
+              {
+                // Vector search for semantic meaning
+                vectorSearch: {
+                  vector: embedding,
+                  path: "embedding",
+                  numCandidates: 150,
+                  limit: 15
+                }
+              },
+              {
+                // Full-text search for keyword matching
+                text: {
+                  query: query,
+                  path: { wildcard: "*" }
+                }
+              }
+            ]
+          }
         }
       },
+      // Reciprocal Rank Fusion (RRF) reranks the combined results
+      { $rank: { rank_alternative: { 'rrf': {} } } },
+      { $limit: 10 },
       {
         $project: {
           _id: 0,
           source_file: 1,
           text: 1,
-          score: { $meta: "vectorSearchScore" }
+          score: { $meta: "searchScore" }
         }
       }
     ];
@@ -99,3 +120,4 @@ module.exports = async function (context, req) {
     };
   }
 };
+

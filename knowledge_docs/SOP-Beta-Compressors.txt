@@ -1,0 +1,30 @@
+Standard Operating Procedure - Beta-Class Compressors
+Document ID: SOP-BETA-V2.1
+1. Scope
+This document covers standard operating, monitoring, and preventive maintenance procedures for all Beta-class compressor units, including meter-comp-beta.
+
+2. Operating Parameters
+Normal Consumption Range: 5.5 kWh to 7.5 kWh (90th percentile).
+
+Thermal Threshold: Sustained operation above 7.5 kWh (p90) indicates a high risk of thermal overload and requires immediate attention.
+
+Vibration Alert Threshold: 1.5 mm/s.
+
+3. Anomaly Response Protocol
+3.1. Sustained High Consumption (p90 > 7.5 kWh)
+Priority: High.
+
+Action 1: Immediately reduce operational pressure by 25% to lower thermal load. Execute command reduce_pressure with value: 0.25.
+
+Action 2: Create a "Preventive Maintenance" ticket. The issue must cite "Sustained high consumption indicating thermal overload risk."
+
+Action 3: Schedule a thermal inspection within the next 48 hours (SLA: 48h).
+
+3.2. Sudden Consumption Spike (>15%)
+Priority: Critical.
+
+Action 1: Immediately reduce operational pressure by 50%. Execute command reduce_pressure with value: 0.50.
+
+Action 2: Create a "Corrective Maintenance" ticket. The issue must cite "Sudden power spike indicating potential mechanical failure."
+
+Action 3: Physical inspection is mandatory before returning the unit to full service.

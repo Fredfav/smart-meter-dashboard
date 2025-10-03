@@ -1,0 +1,17 @@
+INCIDENT REPORT #45C - 2025-02-17
+ASSET INVOLVED: Compressor Unit Beta (meter-comp-beta)
+
+SUMMARY:
+At 11:00 UTC, a "High" priority maintenance ticket was automatically generated due to sustained high energy consumption. The 90th percentile (p90) of consumption had reached 7.8 kWh, exceeding the 7.5 kWh thermal threshold.
+
+ACTIONS TAKEN:
+Following the Standard Operating Procedure (SOP-BETA-V2.1), the operational pressure was immediately reduced by 25%. A thermal inspection was scheduled.
+
+ROOT CAUSE ANALYSIS:
+The inspection found significant fouling on the primary impeller, which was reducing the unit's efficiency and causing it to draw more power to compensate. The proactive alert and pressure reduction prevented a more serious thermal overload event.
+
+FINANCIAL IMPACT:
+
+Cost of cleaning and maintenance: €15,000.
+
+Estimated cost of avoided failure and downtime: €250,000.
