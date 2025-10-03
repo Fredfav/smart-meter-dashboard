@@ -207,136 +207,109 @@ export default function PmAlertPanel({
 
 async function approveAndExecute() {
     if (!alert?._id) return;
-    setBusy(true); setErr(null);
-    try {
-      // --- START OF ADDITIONS ---
-      // 1. Target the correct backend function
-      const execUrl = `${base}/api/RecordExecutionImpact`;
+    setBusy(true); setErr(null); setExecData(null); // Reset state
 
-      // 2. Send the complete data payload the function needs
-      const bodyPayload = {
-        id: alert._id,
+    // Define the API endpoints for each step
+    const createTicketUrl = `${base}/api/CreateMaintenanceTicket`;
+    const recordImpactUrl = `${base}/api/RecordExecutionImpact`;
+
+    let ticketId = null;
+    let ticketResponse = {};
+    let impactResponse = {};
+
+    try {
+      // --- STEP 1: Create the Maintenance Ticket ---
+      const ticketPayload = {
+        assetId: meta?.assetId,
+        padId: padHint,
+        issue: meta?.title,
+        priority: meta?.level || "High",
+        status: "Open",
+        evidence: {
+          risk: meta?.risk,
+          level: meta?.level,
+          analyzer: "PM Alert Panel Action",
+          tops: meta?.tops
+        }
+      };
+
+      const ticketRes = await fetch(createTicketUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(ticketPayload),
+      });
+      ticketResponse = await ticketRes.json();
+      if (!ticketRes.ok) {
+        throw new Error(ticketResponse.error || "Failed to create maintenance ticket");
+      }
+      ticketId = ticketResponse?.ticket_id || ticketResponse?.insertedId;
+      if (!ticketId) {
+        throw new Error("Ticket was created but no ID was returned.");
+      }
+
+
+      // --- STEP 2: Record Execution Impact (which also triggers the control simulator) ---
+      const impactPayload = {
         padId: padHint,
         meterId: meta?.assetId,
-        action: "reduce_load", // Default action from plan
+        ticketId: ticketId, // Pass the new ticket ID from Step 1
+        action: "reduce_load",
         derate_pct: 0.25,
         duration_min: 5,
         e_in_kW_avg: padBalance?.summary?.E_in_kW,
         agentRunId: alert?.agentRunId || null,
-        ticketId: execData?.ticketId || null,
         context: {
           alert_issue: meta?.title,
           alert_level: meta?.level,
-          alert_risk: meta?.risk
-        }
+          alert_risk: meta?.risk,
+        },
       };
-      // --- END OF ADDITIONS ---
 
-      const res  = await fetch(execUrl, {
+      console.log("Step 2: Recording execution impact...");
+      const impactRes = await fetch(recordImpactUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        // 3. Use the new payload
-        body: JSON.stringify(bodyPayload)
+        body: JSON.stringify(impactPayload),
       });
+      impactResponse = await impactRes.json();
+      if (!impactRes.ok) {
+        throw new Error(impactResponse.error || "Failed to record execution impact");
+      }
+      console.log("Impact recorded successfully.");
 
-      // --- ALL CODE BELOW THIS LINE IS YOUR ORIGINAL, UNCHANGED LOGIC ---
-      const text = await res.text();
-      let body; try { body = JSON.parse(text); } catch { body = { raw: text, status: res.status }; }
-      if (!res.ok) throw new Error(body?.error || `Execute failed (${res.status})`);
 
-      // normalize results
-      const candidateArrays = [
-        body?.evidence?.executed_actions,
-        body?.evidence?.executedActions,
-        body?.executed_actions,
-        body?.actions,
-        body?.result?.executed_actions,
-        body?.result?.actions
+      // --- FINALIZE: Combine results for UI display ---
+      const finalExecutedActions = [
+        {
+          function: "create_maintenance_ticket",
+          ok: true,
+          status: ticketRes.status,
+          response: { body: ticketResponse },
+        },
+        // The impactResponse contains results for control_simulator and record_impact
+        ...(impactResponse?.evidence?.executed_actions || [])
       ];
-      const rawExec = candidateArrays.find((arr) => Array.isArray(arr)) || [];
-
-      const truthy = (v) =>
-        v === true || v === 1 || v === "1" ||
-        String(v).toLowerCase() === "true" ||
-        String(v).toLowerCase() === "ok" ||
-        String(v).toLowerCase() === "success" ||
-        String(v).toLowerCase() === "completed";
-
-      const falsy = (v) =>
-        v === false || v === 0 || v === "0" ||
-        String(v).toLowerCase() === "false" ||
-        String(v).toLowerCase() === "fail" ||
-        String(v).toLowerCase() === "failed" ||
-        String(v).toLowerCase() === "error";
-
-      const getStatus = (a) =>
-        (typeof a?.status === "number" && a.status) ||
-        (typeof a?.response?.status === "number" && a.response.status) ||
-        (typeof a?.response?.statusCode === "number" && a.response.statusCode) ||
-        (typeof a?.response?.body?.status === "number" && a.response.body.status) ||
-        undefined;
-
-      const bodySaysOk = (a) => {
-        const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
-        return truthy(b.success) || truthy(b.ok) || truthy(b.executed) || truthy(b.completed);
-      };
-
-      const bodySaysFail = (a) => {
-        const b = a?.response?.body ?? a?.body ?? a?.result ?? {};
-        return falsy(b.success) || falsy(b.ok) || falsy(b.executed) || falsy(b.completed);
-      };
-
-      const hasErrorFlag = (a) => !!(a?.error || a?.reason || a?.response?.body?.error || a?.response?.body?.message);
-
-      const overallHttpOk = res.status >= 200 && res.status < 300;
-      const inferOk = (a) => {
-        const st = getStatus(a);
-        if (a?.ok === true) return true;
-        if (typeof st === "number" && st >= 200 && st < 300) return true;
-        if (bodySaysOk(a)) return true;
-        if (a?.ok === false) return false;
-        if (typeof st === "number" && st >= 400) return false;
-        if (bodySaysFail(a) || hasErrorFlag(a)) return false;
-        return overallHttpOk;
-      };
-
-      const proposedFns = Array.isArray(meta?.proposed) ? meta.proposed.map(p => String(p?.function || "")) : [];
-      const norm = (a = {}, idx = 0) => {
-        const primary =
-          a.function || a.name || a.action || a.tool || a.type ||
-          a?.args?.function || a?.args?.action || "";
-        const fallback = proposedFns[idx] || "action";
-        const fnName = String(primary || fallback);
-
-        return {
-          function: fnName,
-          ok: inferOk(a),
-          status: getStatus(a),
-          response: a.response || (a.body ? { body: a.body } : undefined),
-          args: a.args,
-          error: a.error,
-          reason: a.reason
-        };
-      };
-
-      const executed_actions = rawExec.map((a, i) => norm(a, i));
-      const ticketId =
-        body?.ticketId ||
-        body?.evidence?.ticketId ||
-        executed_actions.find((x) => x.function === "create_maintenance_ticket")?.response?.body?._id ||
-        null;
-
+      
       setExecData({
         ok: true,
-        status: res.status,
-        raw: body,
-        executed_actions,
-        ticketId
+        status: impactRes.status,
+        raw: { ticketResponse, impactResponse },
+        executed_actions: finalExecutedActions,
+        ticketId: ticketId,
       });
-
+      
       onAfterAction && onAfterAction({ type: "executed", id: alert._id, ticketId });
+
     } catch (e) {
-      setExecData({ ok:false, error: String(e?.message || e) });
+      // Build a partial result for display if one step failed
+      const partialActions = [];
+      if (ticketId) {
+          partialActions.push({ function: "create_maintenance_ticket", ok: true, status: 201, response: { body: ticketResponse } });
+      } else if (Object.keys(ticketResponse).length > 0) {
+          partialActions.push({ function: "create_maintenance_ticket", ok: false, error: e.message, response: { body: ticketResponse } });
+      }
+      
+      setExecData({ ok: false, error: String(e?.message || e), executed_actions: partialActions, ticketId });
       setErr(String(e?.message || e));
     } finally {
       setBusy(false);

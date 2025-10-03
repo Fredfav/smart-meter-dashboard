@@ -3,7 +3,6 @@ const { MongoClient } = require("mongodb");
 const URI  = process.env.MONGODB_URI || process.env.MONGO_URI;
 const DB   = process.env.DATABASE_NAME || "leafy_smart_meters";
 const IMPACT_COLL = "maintenance_impacts";
-const TICKETS_COLL = "maintenance_tickets";
 const CONTROL_URL = process.env.CONTROL_SIMULATOR_URL;
 
 const CO2E_PER_MWH      = Number(process.env.CO2E_PER_MWH || 0.15);
@@ -23,6 +22,8 @@ module.exports = async (context, req) => {
     const b = req.body || {};
     const padId    = String(b.padId || "").trim();
     const meterId  = String(b.meterId || "").trim();
+    // This function now accepts the ID of the ticket created by the previous step.
+    const ticketId = b.ticketId || null;
     const action   = String(b.action || "reduce_load").trim();
     const derate   = Math.max(0, Math.min(1, Number(b.derate_pct ?? 0.25)));
     const duration = Math.max(0.1, Math.min(120, Number(b.duration_min ?? 6)));
@@ -34,6 +35,7 @@ module.exports = async (context, req) => {
     }
 
     // --- 1. Reduce the Load (Execute Action) ---
+    // This part remains, as it's part of the execution flow from the PM Alert panel.
     if (CONTROL_URL) {
       try {
         const controlPayload = { action: action, meterId: meterId, value: derate };
@@ -46,7 +48,6 @@ module.exports = async (context, req) => {
         context.log.info(`Successfully called ControlSimulator for meter ${meterId}`);
       } catch (err) {
         context.log.error("Failed to call ControlSimulator function:", err.message);
-        // Throw error to stop execution if the command fails
         throw err;
       }
     } else {
@@ -56,26 +57,8 @@ module.exports = async (context, req) => {
     if (!client) { client = new MongoClient(URI, { maxPoolSize: 8 }); await client.connect(); }
     const db = client.db(DB);
     
-    // --- 2. Create a Maintenance Ticket ---
-    let ticketId = null;
-    try {
-      const ticketDocument = {
-        assetId: meterId, padId: padId,
-        issue: b.context?.alert_issue || `Action required on ${meterId}`,
-        priority: b.context?.alert_level || "Critical",
-        status: "Open", createdAt: new Date(),
-        attachments: [],
-        evidence: {
-          risk: b.context?.alert_risk, level: b.context?.alert_level, analyzer: "PM Alert Panel Action"
-        }
-      };
-      const result = await db.collection(TICKETS_COLL).insertOne(ticketDocument);
-      ticketId = result.insertedId;
-      context.log.info(`Created ticket with ID: ${ticketId}`);
-    } catch (err) {
-      context.log.error("Failed to create maintenance ticket:", err.message);
-      // Non-fatal, continue to record impact even if ticket fails
-    }
+    // --- 2. Create a Maintenance Ticket (REMOVED) ---
+    // The ticket creation logic has been fully removed from this function.
 
     // --- 3. Record the Impact ---
     const hours = duration / 60;
@@ -86,7 +69,9 @@ module.exports = async (context, req) => {
     await db.collection(IMPACT_COLL).insertOne({
       ts: new Date(), padId, meterId, action, derate_pct: derate, duration_min: duration, e_in_kW_avg: PkW,
       saved_MWh, impact: { usd_avoided: usd, co2e_avoided_t: co2 },
-      ticketId: ticketId, agentRunId: b.agentRunId || null, context: b.context || null
+      // Use the ticketId that was passed into this function.
+      ticketId: ticketId,
+      agentRunId: b.agentRunId || null, context: b.context || null
     });
 
     // --- AND Trigger the Delta Bump ---
@@ -116,11 +101,13 @@ module.exports = async (context, req) => {
 
     const responseBody = {
       ok: true,
-      ticketId: ticketId,
+      ticketId: ticketId, // Return the ID that was passed in
+      message: "Execution impact recorded successfully.",
       evidence: {
         executed_actions: [
           { function: "control_simulator", ok: true, status: 200, response: { body: { success: true, meterId } } },
-          { function: "create_maintenance_ticket", ok: true, status: 201, response: { body: { success: true, _id: ticketId } } }
+          // The response now accurately reflects that impact was recorded, not that a ticket was created.
+          { function: "record_impact", ok: true, status: 201, response: { body: { success: true, ticketId } } }
         ]
       }
     };

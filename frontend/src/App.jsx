@@ -18,8 +18,6 @@ import PmAlertPanel from "./pm-alert/PmAlertPanel";
 import { usePmAlertFeed } from "./pm-alert/usePmAlertFeed";
 import ErrorBoundary from "./pm-alert/ErrorBoundary";
 
-import MaintenanceTicketsPanel from "./components/MaintenanceTicketsPanel";
-
 import { API_BASE, getJson } from './api'
 
 ChartJS.register(
@@ -49,6 +47,14 @@ const openFabric = () =>
     "_blank",
     "noopener,noreferrer"
   );
+// Deep link to Fabric report filtered by padId (and optional alertId)
+const buildFabricLinkForPad = (padId, alertId) => {
+  const base = `https://app.fabric.microsoft.com/groups/${FABRIC_WORKSPACE_ID}/reports/${FABRIC_REPORT_ID}/ReportSection`;
+  const filters = [];
+  if (padId)   filters.push(`alerts/padId eq '${padId}'`);
+  if (alertId) filters.push(`alerts/id eq '${alertId}'`);
+  return filters.length ? `${base}?filter=${encodeURIComponent(filters.join(" and "))}` : base;
+};
 
 // === Visual ===
 const CHART_COLORS = ["#2563eb", "#db2777", "#f97316", "#16a34a", "#7c3aed", "#ca8a04"];
@@ -723,6 +729,9 @@ function App() {
   const [expandedTicketKey, setExpandedTicketKey] = useState(null); // ticket_id or _id
   const [fullTicketCacheByKey, setFullTicketCacheByKey] = useState({}); // key -> full doc
   const [isUpdatingActionState, setIsUpdatingActionState] = useState(false);
+  
+  // Freeze tickets after an action so the UI doesn't flicker back to legacy rows
+  const [ticketsFreezeUntil, setTicketsFreezeUntil] = useState(0);
 
   // --- Helper: stable key for a ticket row (prefer human ticket_id) ---
   const ticketKey = (t) => t?.ticket_id || t?._id || t?.assetId || `${t.assetId}-${t.createdAt}`;
@@ -749,17 +758,38 @@ function App() {
   };
 
   // Build compact badge text from LIST fields (works with view=min)
+  // Build compact badge text from LIST fields (works with view=min)
   const buildBadgeFromListItem = (ticketMin) => {
     const level   = ticketMin?.risk?.level || ticketMin?.priority;
     const score   = ticketMin?.risk?.score != null ? formatPercentFromUnit(ticketMin.risk.score) : null;
     const topFact = Array.isArray(ticketMin?.risk?.top_factors) ? ticketMin.risk.top_factors[0] : null;
     const factor  = factorToReadable(topFact);
+
+    // Prefer cause from the one-line summary…
     const summary = String(ticketMin?.explanation?.summary || "");
-    const cause   = (summary.match(/(overload|drift|anomaly)/i) || [])[1] || "Alert";
+    let cause = null;
+    const m = summary.toLowerCase().match(/overload|drift|anomaly|surcharge|surge/);
+    if (m) cause = m[0];
+
+    // …fallback: infer a readable cause from the top factor name
+    if (!cause && topFact?.name) {
+      const name = topFact.name;
+      const map = {
+        "24h_consumption_spike": "overload",
+        "evening_peak_persistency": "evening peak",
+        "thermal_load_index": "thermal"
+      };
+      cause = map[name] || null;
+    }
+
+    // Optional slot if AOAI put it in the sentence (kept last to stay short)
     const peakFromSummary = (summary.match(/peak\s(\d{2}:\d{2}–\d{2}:\d{2})/i) || [])[1] || null;
+
     const parts = [score, cause, factor, peakFromSummary].filter(Boolean);
+    if (parts.length === 0) return null;
     return { text: parts.join(" • "), level };
   };
+
 
   // --- Toggle: open/close a row and fetch the full ticket on demand ---
   async function onToggleTicketRow(ticketMin) {
@@ -1025,15 +1055,21 @@ useEffect(() => {
       try {
         const [metersRes, ticketsRes, dataRes] = await Promise.all([
           fetch(METER_LIST_API_URL),
-          fetch(TICKETS_API_URL),
+          fetch(`${TICKETS_API_URL}?view=full&limit=50&sort=desc`),
           fetch(`${DATA_API_URL}?range=${timeRange}`),
         ]);
 
         if (metersRes.ok) setMeterList(await metersRes.json());
         if (ticketsRes.ok) {
           const t = await ticketsRes.json();
-          setTickets(Array.isArray(t) ? t : []);
-        } else setTickets([]);
+          // If we're within the freeze window, don't overwrite the current enriched view
+          if (Date.now() >= ticketsFreezeUntil) {
+            setTickets(Array.isArray(t) ? t : []);
+          }
+        } else {
+          if (Date.now() >= ticketsFreezeUntil) setTickets([]);
+        }
+
 
         if (dataRes.ok) {
           const payload = await dataRes.json();
@@ -1159,13 +1195,19 @@ useEffect(() => {
 
   // Approve (execute)
   const approve = async () => {
+    if (executing) return;         // guard double-click
     if (!agentResponse) return;
+
     const dataToAnalyze = selectedMeterId
       ? meterData.filter((d) => d.meter_id === selectedMeterId)
       : meterData;
     if (dataToAnalyze.length === 0) return;
 
+    // --- Build a unique action list: at most one of each (keyed by function+args)
     const proposals = agentResponse?.evidence?.proposed_actions || [];
+    const unique = [];
+    const seen = new Set();
+
     setExecuting(true);
     try {
       const res = await fetch(AGENT_API_URL, {
@@ -1175,12 +1217,13 @@ useEffect(() => {
           meterData: dataToAnalyze,
           conversationHistory: agentResponse?.history || [],
           allowActions: true,
-          executeActions: proposals,
+          executeActions: unique,     // ← de-duplicated
         }),
       });
       if (!res.ok) throw new Error(`AI Agent failed: ${res.status}`);
       const body = await res.json();
 
+      // Keep your state updates
       setAgentResponse((prev) => ({
         ...(prev || {}),
         final_plan: prev?.final_plan || body?.final_plan || "",
@@ -1188,43 +1231,13 @@ useEffect(() => {
         history: prev?.history || body?.history || [],
       }));
 
-      // NEW: capture last action (for story beat)
-      const executed = body?.evidence?.executed_actions || [];
-      const ctl = executed.find(a => a.function === "control_simulator" && a.ok);
-      if (ctl) {
-        // % derate (0–1) + 6-min demo window
-        const derate = (typeof ctl.args?.value === "number" ? ctl.args.value : 0.25);
-        const pct = Math.round(derate * 100);
-        const durH = 0.10; // 6 minutes
-
-        // Inlet avg power from PadBalance if available; fallback to 10 MW
-        const PkW = Number(padBalance?.summary?.E_in_kW) || 10000;
-        const CO2E_PER_MWH = 0.15;
-        const savedMWh = (PkW * derate) * durH / 1000; // kW*h → MWh
-        const estimatedCO2 = +(savedMWh * CO2E_PER_MWH).toFixed(2);
-
-        // Simple dollar model (same you’ll use on backend KPI)
-        const LOSS_PER_HOUR_USD = 55000; // tweak if needed
-        const estimatedUsd = Math.round(LOSS_PER_HOUR_USD * durH);
-
-        // bump strip immediately; KPI poll will reconcile to DB truth next minute
-        setKpi(k => ({
-          ...k,
-          usd_protected: (k.usd_protected || 0) + estimatedUsd,
-          co2e_avoided_t: +( (k.co2e_avoided_t || 0) + estimatedCO2 ).toFixed(2),
-          actions: (k.actions || 0) + 1
-        }));
-
-        // keep your lastAction text
-        setLastAction({
-          text: `Derate ${pct}% on ${ctl.args?.meterId || "asset"} · saved ≈ $${estimatedUsd.toLocaleString()}`,
-          when: new Date().toLocaleTimeString()
-        });
-      }
-
+      // (optional) Pull the latest tickets once; freeze prevents flicker
       try {
-        const t = await fetch(TICKETS_API_URL);
-        if (t.ok) setTickets(await t.json());
+        const t = await fetch(`${TICKETS_API_URL}?view=full&limit=50&sort=desc`);
+        if (t.ok) {
+          const list = await t.json();
+          setTickets(Array.isArray(list) ? list : []);
+        }
       } catch {}
     } catch (e) {
       setAgentResponse((prev) => ({
@@ -1232,8 +1245,11 @@ useEffect(() => {
         evidence: { ...(prev?.evidence || {}), executed_actions: [{ function: "execute", ok: false, error: e.message }] },
         final_plan: prev?.final_plan || "Execution attempted.",
       }));
-    } finally { setExecuting(false); }
+    } finally {
+      setExecuting(false);
+    }
   };
+
 
   // Build curated demo (server → local fallback) and PIN curated so it persists
   const buildCuratedDemo = async () => {
@@ -1377,7 +1393,11 @@ useEffect(() => {
 
   // Tickets (sort, filter by asset)
   const ticketsToShow = (Array.isArray(tickets) ? tickets : [])
-    .filter((t) => !selectedMeterId || t.assetId === selectedMeterId)
+    .filter((t) =>
+      !selectedMeterId ||
+      t.assetId === selectedMeterId ||                 // legacy
+      t?.asset?.id === selectedMeterId                 // enriched
+    )
     .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
   const fmtUTC = (ts) => ts ? new Date(ts).toISOString().replace("T", " ").replace("Z", " UTC") : "—";
 
@@ -1555,34 +1575,59 @@ const fleetSummary = (() => {
                   const attachmentsArray = Array.isArray(ticketMin.attachments) ? ticketMin.attachments : [];
                   const legacyEvidence = ticketMin.evidence || null;
 
-                  // badge content from LIST doc
+                  // Badge from LIST doc (view=min)
                   const badgeInfo = buildBadgeFromListItem(ticketMin);
-                  const badgeColors = badgeColorsForLevel(badgeInfo.level);
+                  const badgeColors = badgeInfo ? badgeColorsForLevel(badgeInfo.level) : null;
+
+                  // Expand/collapse state + full document
                   const isExpanded = expandedTicketKey === key;
-                  const fullDoc = fullTicketCacheByKey[key] || ticketMin; // render min while full loads
+                  const fullDoc = fullTicketCacheByKey[key] || ticketMin;
+
+                  // Header text: issue if present, else a short sentence from summary (no asset)
+                  const headerIssue =
+                    ticketMin.issue ||
+                    (ticketMin?.explanation?.summary
+                      ? String(ticketMin.explanation.summary).split(/[.!?]\s/)[0].slice(0, 140)
+                      : "—");
+
+                  // Show details automatically when enrichment exists, or when toggled open
+                  const hasEnrichment =
+                    !!ticketMin?.explanation?.summary ||
+                    (Array.isArray(ticketMin?.recommended_actions) && ticketMin.recommended_actions.length > 0);
+                  const showInline = isExpanded || hasEnrichment;
 
                   return (
                     <div key={key || rowIndex} style={styles.ticketItem}>
                       <p>
                         <span style={priorityStyle(pr)}>{pr}</span>
                         <span style={statusStyle(st)}>{st}</span>
-                        &nbsp; <strong>Asset:</strong> {ticketMin.asset?.id || ticketMin.assetId || "—"}
-                        &nbsp;|&nbsp; <strong>Issue:</strong> {ticketMin.issue || "—"}
-                        &nbsp;|&nbsp;
-                        {/* Badge button — toggles inline details */}
-                        <button
-                          onClick={() => onToggleTicketRow(ticketMin)}
-                          title="Details"
-                          style={{
-                            background: badgeColors.bg, color: badgeColors.fg, border: `1px solid ${badgeColors.bd}`,
-                            borderRadius: 16, padding: "4px 10px", fontSize: 12, cursor: "pointer",
-                            marginLeft: 8, whiteSpace: "nowrap"
-                          }}
-                        >
-                          {badgeInfo.text || "View"}
-                        </button>
+                        &nbsp;|&nbsp; <strong>Issue:</strong> {headerIssue}
+                        {/* Badge — click to toggle extra details when you want to */}
+                        {badgeInfo && (
+                          <>
+                            &nbsp;|&nbsp;
+                            <button
+                              onClick={() => onToggleTicketRow(ticketMin)}
+                              title="Details"
+                              style={{
+                                background: badgeColors.bg,
+                                color: badgeColors.fg,
+                                border: `1px solid ${badgeColors.bd}`,
+                                borderRadius: 16,
+                                padding: "4px 10px",
+                                fontSize: 12,
+                                cursor: "pointer",
+                                marginLeft: 8,
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {badgeInfo.text}
+                            </button>
+                          </>
+                        )}
                       </p>
 
+                      {/* Attachments (legacy) */}
                       {attachmentsArray.length > 0 && (
                         <p style={{ marginTop: 4 }}>
                           {attachmentsArray.map((attachmentItem, attachmentIdx) => (
@@ -1593,20 +1638,27 @@ const fleetSummary = (() => {
                         </p>
                       )}
 
-                      {legacyEvidence && (
+                      {/* Legacy evidence — hide if enriched evidence exists, to avoid duplication */}
+                      {legacyEvidence && !(Array.isArray(ticketMin?.explanation?.evidence) && ticketMin.explanation.evidence.length > 0) && (
                         <details style={{ marginTop: 6 }}>
                           <summary style={{ cursor: "pointer", color: "#1d4ed8", fontWeight: 600 }}>Evidence</summary>
                           <div style={{ paddingTop: 6 }}>
                             {legacyEvidence.stats && (
                               <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: "#0f172a" }}>
                                 {"mean" in legacyEvidence.stats && (
-                                  <li>Mean: <b>{Number(legacyEvidence.stats.mean).toFixed(2)}</b> kWh</li>
+                                  <li>
+                                    Mean: <b>{Number(legacyEvidence.stats.mean).toFixed(2)}</b> kWh
+                                  </li>
                                 )}
                                 {"p90" in legacyEvidence.stats && (
-                                  <li>p90: <b>{Number(legacyEvidence.stats.p90).toFixed(2)}</b> kWh</li>
+                                  <li>
+                                    p90: <b>{Number(legacyEvidence.stats.p90).toFixed(2)}</b> kWh
+                                  </li>
                                 )}
                                 {"min" in legacyEvidence.stats && "max" in legacyEvidence.stats && (
-                                  <li>Range: <b>{Number(legacyEvidence.stats.min).toFixed(3)}</b>–<b>{Number(legacyEvidence.stats.max).toFixed(3)}</b> kWh</li>
+                                  <li>
+                                    Range: <b>{Number(legacyEvidence.stats.min).toFixed(3)}</b>–<b>{Number(legacyEvidence.stats.max).toFixed(3)}</b> kWh
+                                  </li>
                                 )}
                               </ul>
                             )}
@@ -1625,7 +1677,9 @@ const fleetSummary = (() => {
                             {Array.isArray(legacyEvidence.kb_ids) && legacyEvidence.kb_ids.length > 0 && (
                               <p style={{ marginTop: 6 }}>
                                 {legacyEvidence.kb_ids.slice(0, 6).map((kbItem, kbIdx) => (
-                                  <span key={kbIdx} style={chip(String(kbItem))}>{String(kbItem)}</span>
+                                  <span key={kbIdx} style={chip(String(kbItem))}>
+                                    {String(kbItem)}
+                                  </span>
                                 ))}
                               </p>
                             )}
@@ -1637,65 +1691,111 @@ const fleetSummary = (() => {
                         </details>
                       )}
 
-                      {/* --- Inline details (rendered only when row is expanded) --- */}
-                      {isExpanded && (
-                        <div style={{ marginTop: 8, border: "1px solid #e5e7eb", borderRadius: 8, padding: 10, background: "#f8fafc" }}>
-                          {fullDoc.explanation?.summary && (
-                            <p style={{ margin: "4px 0", color: "#0f172a" }}>
-                              <strong>Why:</strong> {fullDoc.explanation.summary}
-                              {fullDoc.explanation.confidence != null
-                                ? ` (conf. ${Number(fullDoc.explanation.confidence).toFixed(2)})`
-                                : ""}
-                            </p>
-                          )}
+                      {/* --- Inline details (auto when enriched, or when manually expanded) --- */}
+                      {showInline && (() => {
+                        // One-sentence "Why" (first sentence); safe fallback
+                        const why = fullDoc?.explanation?.summary
+                          ? String(fullDoc.explanation.summary).split(/[.!?]\s/)[0] + "."
+                          : "Automated explanation not available for this ticket.";
 
-                          {Array.isArray(fullDoc.explanation?.evidence) && fullDoc.explanation.evidence.length > 0 && (
-                            <p style={{ margin: "4px 0", color: "#0f172a" }}>
-                              <strong>Evidence:</strong> {fullDoc.explanation.evidence.slice(0, 3).join(" • ")}
-                            </p>
-                          )}
+                        // Up to 3 pieces of evidence from enrichment
+                        const proofs =
+                          Array.isArray(fullDoc?.explanation?.evidence) && fullDoc.explanation.evidence.length
+                            ? fullDoc.explanation.evidence.slice(0, 3)
+                            : [];
 
-                          {Array.isArray(fullDoc.recommended_actions) && fullDoc.recommended_actions.length > 0 && (
-                            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "6px 0" }}>
-                              {fullDoc.recommended_actions.slice(0, 2).map((actionItem, actionIdx) => (
-                                <div key={actionIdx} style={{ border: "1px solid #cbd5e1", borderRadius: 8, padding: "6px 8px", background: "#ffffff" }}>
-                                  <div style={{ fontWeight: 700, marginBottom: 2 }}>{actionItem.action}</div>
-                                  <div style={{ fontSize: 12, color: "#334155" }}>
-                                    {actionItem.target ? <>Target: <b>{actionItem.target}</b><br /></> : null}
-                                    {typeof actionItem.eta_hours === "number" ? <>ETA: <b>{actionItem.eta_hours} h</b><br /></> : null}
-                                    {typeof actionItem.sla_hours === "number" ? <>SLA: <b>{actionItem.sla_hours} h</b><br /></> : null}
-                                    {actionItem.state ? <>State: <b>{actionItem.state}</b></> : null}
-                                  </div>
-                                  <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                                    <button
-                                      disabled={isUpdatingActionState}
-                                      onClick={() => onUpdateRecommendedAction(key, actionIdx, "planned")}
-                                      style={{ border: "1px solid #1d4ed8", color: "#1d4ed8", background: "white", borderRadius: 6, padding: "4px 8px", cursor: "pointer" }}
-                                    >
-                                      Plan
-                                    </button>
-                                    <button
-                                      disabled={isUpdatingActionState}
-                                      onClick={() => onUpdateRecommendedAction(key, actionIdx, "done")}
-                                      style={{ border: "1px solid #16a34a", color: "white", background: "#16a34a", borderRadius: 6, padding: "4px 8px", cursor: "pointer" }}
-                                    >
-                                      Mark done
-                                    </button>
-                                  </div>
-                                </div>
-                              ))}
+                        // Up to 2 recommended actions
+                        const actions = Array.isArray(fullDoc?.recommended_actions)
+                          ? fullDoc.recommended_actions.slice(0, 2)
+                          : [];
+
+                        // Optional sources
+                        const sources = Array.isArray(fullDoc?.knowledge_sources) ? fullDoc.knowledge_sources : [];
+
+                        // Context fields (no asset in UI)
+                        const windowLbl =
+                          fullDoc?.time_window?.start && fullDoc?.time_window?.end
+                            ? `${new Date(fullDoc.time_window.start).toISOString().slice(11, 16)}–${new Date(fullDoc.time_window.end).toISOString().slice(11, 16)}Z`
+                            : "—";
+                        const padFromDoc = fullDoc?.padId ?? null;
+
+                        return (
+                          <div style={{ marginTop: 8, border: "1px solid #e5e7eb", borderRadius: 8, padding: 10, background: "#f8fafc" }}>
+                            {/* Why */}
+                            <p style={{ margin: "4px 0", color: "#0f172a" }}>
+                              <strong>Why: </strong>{why}
+                              {fullDoc?.explanation?.confidence != null ? ` (conf. ${Number(fullDoc.explanation.confidence).toFixed(2)})` : ""}
+                            </p>
+
+                            {/* Evidence */}
+                            {proofs.length > 0 && (
+                              <div style={{ margin: "6px 0" }}>
+                                <strong>Evidence: </strong>
+                                <ul style={{ margin: "4px 0 0 16px", color: "#0f172a" }}>
+                                  {proofs.map((p, i) => (
+                                    <li key={i}>{String(p)}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {/* Actions */}
+                            {actions.length > 0 && (
+                              <div style={{ margin: "6px 0" }}>
+                                <strong>Actions: </strong>
+                                <ul style={{ margin: "4px 0 0 16px", color: "#0f172a" }}>
+                                  {actions.map((a, i) => (
+                                    <li key={i}>
+                                      {a.action}
+                                      {a.target ? ` — target: ${a.target}` : ""}
+                                      {typeof a.eta_hours === "number" ? ` — ETA: ${a.eta_hours}h` : ""}
+                                      {typeof a.sla_hours === "number" ? ` — SLA: ${a.sla_hours}h` : ""}
+                                      {a.state ? ` — state: ${a.state}` : ""}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {/* Sources */}
+                            {sources.length > 0 && (
+                              <div style={{ fontSize: 12, color: "#334155", marginTop: 6 }}>
+                                <strong>Sources:</strong>
+                                <ul style={{ margin: "4px 0 0 18px" }}>
+                                  {sources.map((s, i) => (
+                                    <li key={i}>
+                                      {s.title}
+                                      {s.url ? (
+                                        <>
+                                          {" "}
+                                          —{" "}
+                                          <a href={s.url} target="_blank" rel="noreferrer">
+                                            open
+                                          </a>
+                                        </>
+                                      ) : null}
+                                      {s.snippet ? (
+                                        <>
+                                          {" "}
+                                          — <em>{s.snippet}</em>
+                                        </>
+                                      ) : null}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {/* Context (no asset) */}
+                            <div style={{ fontSize: 12, color: "#64748b", marginTop: 8 }}>
+                              <strong>Context: </strong>
+                              {`Window ${windowLbl}`}
+                              {padFromDoc ? ` · PAD ${padFromDoc}` : ""}
                             </div>
-                          )}
-
-                          <div style={{ fontSize: 12, color: "#64748b" }}>
-                            <strong>Context:</strong> {fullDoc?.asset?.id || fullDoc.assetId || "—"}
-                            {fullDoc?.asset?.padId ? ` · PAD ${fullDoc.asset.padId}` : ""}
-                            {fullDoc?.time_window?.start && fullDoc?.time_window?.end
-                              ? ` · Window ${new Date(fullDoc.time_window.start).toISOString().slice(11, 16)}–${new Date(fullDoc.time_window.end).toISOString().slice(11, 16)}Z`
-                              : ""}
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
+
                       <p style={{ fontSize: "0.8rem", color: "#64748b" }}>
                         Ticket #{ticketMin.ticket_id || ticketMin._id || "—"} created {fmtUTC(ticketMin.createdAt)}
                       </p>
@@ -1705,9 +1805,9 @@ const fleetSummary = (() => {
               ) : (
                 <p>No maintenance tickets created yet.</p>
               )}
-
             </div>
           </div>
+
         </main>
       )}
     </div>
